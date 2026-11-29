@@ -1,6 +1,6 @@
 """gb10-wfe-waits: park busy-waiting host threads in WFET instead of spinning (aarch64 FEAT_WFxT).
 
-Applied inside every container (head and workers) before the engine starts. Four independent parts; each one
+Applied inside every container (head and workers) before the engine starts. Six independent parts; each one
 either applies completely, is already applied, or is skipped with a reason and leaves the existing file unchanged:
 
   1. b12x RoCE proxy (`b12x/comm/roce/_roce_proxy.c`, standalone b12x or FlashInfer's experimental b12x): the idle
@@ -12,9 +12,24 @@ either applies completely, is already applied, or is skipped with a reason and l
   3. vLLM `shm_broadcast.py`: a reader passes its own read flag to `spinloop()` as well (`rank + 2` instead of
      `rank + 1`); `check()` reads that byte, and the WFET path compares exactly the bytes it is given.
   4. vLLM `envs.py`: `VLLM_USE_SPINLOOP_EXT` defaults to 1 (only if part 2 is in place), so the queue uses it.
+  5. vLLM `shm_broadcast.py`, `MessageQueue.wait_for_message()`: a local reader first waits in `spinloop()` on the
+     current slot's written / read flags (only if part 2 is in place). Newer vLLM gathers worker replies in
+     `_gather_responses()` through `ready()` + `wait_for_message()`, which never reaches `spinloop()`, so the
+     EngineCore spun in `os.sched_yield()` for the whole generation. Not needed (and not applied) on a vLLM without
+     `wait_for_message()`: there EngineCore reads replies through `acquire_read()`, which part 2 already covers.
+  6. CUDA host waits: builds the bundled gb10_cudawait.c into `vllm/gb10_cudawait.so` and lists it in
+     /etc/ld.so.preload. It interposes `cudaStreamSynchronize` / `cudaEventSynchronize`: when the GPU is still busy it
+     has the GPU write a host-mapped word after the awaited work (`cuStreamWriteValue32`) and parks the thread on
+     that word in WFET. CUDA's default (`AUTO`) spins in libcuda on any GB10 worker; `BLOCKING_SYNC` sleeps on an
+     interrupt and costs ~6.5 % single-stream decode. Processes that never wait on CUDA only map the library.
 
 Runtime opt-outs: B12X_ROCE_WFE=0 (proxy spins again), VLLM_SPINLOOP_WFE=0 (spinloop yields again),
-VLLM_USE_SPINLOOP_EXT=0 (stock Python wait). B12X_ROCE_DEBUG=1 prints the proxy's wait mode.
+VLLM_USE_SPINLOOP_EXT=0 (stock Python wait), VLLM_REPLY_WAIT_WFE=0 (part 5 off),
+VLLM_CUDA_WAIT_WFE=0 (part 6 passes CUDA's waits through). B12X_ROCE_DEBUG=1 prints the proxy's wait mode.
+Parts 1-5 park host threads; NCCL's own proxy thread is not touched and polls its completion queue for as long as an
+NCCL operation runs. Route the tensor-parallel collectives through b12x RoCE instead (VLLM_ENABLE_ROCE_ALLREDUCE=1, with
+VLLM_ROCE_ALLREDUCE_MAX_SIZE / VLLM_ROCE_ALLGATHER_MAX_SIZE large enough for the largest prefill chunk) so that part 1
+covers them; see README.md.
 WFE_WAITS_STRICT=1 makes the mod exit 1 if any part had to be skipped.
 """
 from __future__ import annotations
@@ -323,7 +338,7 @@ def spinloop_part() -> bool:
             install(target, target.with_name(target.name + ".stock").read_bytes())
         except OSError as e:
             raise Fatal(f"spinloop: installed extension failed its self-test ({why}) and restoring "
-                        f"{target.name}.stock failed: {e!r}")
+                        f"{target.name}.stock failed: {e!r}") from e
         skip("spinloop", f"installed extension failed its self-test, stock restored: {why}")
         return False
     log(f"spinloop: applied and self-tested ({target})")
@@ -375,6 +390,218 @@ def env_default_part() -> None:
     log("spinloop-default: applied (VLLM_USE_SPINLOOP_EXT now defaults to 1; set it to 0 to opt out)")
 
 
+# ---------------------------------------------------------------- 5. EngineCore reply wait
+REPLY_WAIT_STOCK = """        if self._is_local_reader:
+            self._spin_condition.wait(timeout_ms=timeout_ms)
+        elif self._is_remote_reader:
+            self.remote_socket.poll(timeout=timeout_ms)"""
+REPLY_WAIT_CONST_ANCHOR = "SPINLOOP_TIMEOUT_SECONDS = 0.1\n"
+REPLY_WAIT_CONST = REPLY_WAIT_CONST_ANCHOR + """# gb10-wfe-waits: a local reader's wait_for_message() first waits in spinloop() (VLLM_REPLY_WAIT_WFE=0: stock wait)
+REPLY_WAIT_WFE = SPINLOOP_EXT_ENABLED and os.environ.get("VLLM_REPLY_WAIT_WFE", "1") != "0"
+"""
+REPLY_WAIT_NEW = """        if self._is_local_reader:
+            # gb10-wfe-waits: wait on the slot's flags in spinloop() (WFET) before the SpinCondition fallback.
+            if REPLY_WAIT_WFE:
+                started = time.monotonic()
+                park_s = SPINLOOP_TIMEOUT_SECONDS
+                if timeout_ms is not None:
+                    park_s = min(park_s, max(timeout_ms, 1) / 1000)
+                with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+
+                    def check():
+                        memory_fence()
+                        return bool(metadata_buffer[0]) and not bool(
+                            metadata_buffer[self.local_reader_rank + 1]
+                        )
+
+                    if not check():
+                        spinloop(metadata_buffer[0 : self.local_reader_rank + 2], check, timeout=park_s)
+                    ready_now = check()
+                if self.shutting_down:
+                    raise RuntimeError("cancelled")
+                if ready_now:
+                    return
+                if timeout_ms is not None:
+                    timeout_ms -= int((time.monotonic() - started) * 1000)
+                    if timeout_ms <= 0:
+                        return  # callers re-check ready() and their own deadline
+            self._spin_condition.wait(timeout_ms=timeout_ms)
+        elif self._is_remote_reader:
+            self.remote_socket.poll(timeout=timeout_ms)"""
+
+
+def reply_wait_part() -> None:
+    f = ROOT / "vllm/distributed/device_communicators/shm_broadcast.py"
+    text = f.read_text() if f.is_file() else ""
+    if "VLLM_REPLY_WAIT_WFE" in text:
+        log("reply-wait: already applied")
+        return
+    if "def wait_for_message(" not in text:
+        log("reply-wait: not needed (this vLLM reads worker replies through acquire_read)")
+        return
+    missing = [n.strip() for n in ("SPINLOOP_EXT_ENABLED", "def memory_fence", "\nimport os\n", "\nimport time\n")
+               if n not in text]
+    if text.count(REPLY_WAIT_CONST_ANCHOR) != 1:
+        missing.append("SPINLOOP_TIMEOUT_SECONDS = 0.1")
+    if text.count(REPLY_WAIT_STOCK) != 1 or missing:
+        skip("reply-wait", f"wait_for_message() is not the expected shape (anchor x{text.count(REPLY_WAIT_STOCK)}, "
+                           f"missing {missing}); EngineCore keeps its sched_yield wait")
+        return
+    try:
+        new = text.replace(REPLY_WAIT_CONST_ANCHOR, REPLY_WAIT_CONST).replace(REPLY_WAIT_STOCK, REPLY_WAIT_NEW)
+        install(f, new.encode())
+    except OSError as e:
+        skip("reply-wait", repr(e))
+        return
+    log("reply-wait: applied (VLLM_REPLY_WAIT_WFE=0 to opt out)")
+
+
+# ---------------------------------------------------------------- 6. CUDA host waits
+CUDAWAIT_MARK = b"cuda-wait pid %d: cudaStreamSynchronize / cudaEventSynchronize park in WFET"
+PRELOAD = Path(os.environ.get("WFE_WAITS_LD_PRELOAD_FILE", "/etc/ld.so.preload"))
+CUDAWAIT_SELFTEST = r"""
+import ctypes, re, sys, time
+lib = ctypes.CDLL(sys.argv[1])
+assert lib.cudaStreamSynchronize and lib.cudaEventSynchronize
+try:
+    import torch
+    gpu = torch.cuda.is_available()
+except Exception:
+    gpu = False
+if not gpu:
+    print("cuda-wait self-test: no GPU visible, load test only", file=sys.stderr)
+    sys.exit(0)
+s = torch.cuda.current_stream()
+x = torch.arange(1 << 20, device="cuda", dtype=torch.int64)
+for i in range(20):  # results after both waits, stream and event
+    torch.cuda._sleep(2_000_000)
+    y = (x * 2).sum()
+    if i % 2:
+        s.synchronize()
+    else:
+        e = torch.cuda.Event()
+        e.record()
+        e.synchronize()
+    c = y.to("cpu", non_blocking=True)
+    s.synchronize()
+    assert c.item() == (1 << 20) * ((1 << 20) - 1), c.item()
+# The GPU's store must wake the park: same short kernel, the runtime's own entry point (CUDA's spin) against the
+# interposed one. Without that wake-up a park ends on the event stream or the 1 ms deadline instead.
+path = next(l.split()[-1] for l in open("/proc/self/maps") if re.search(r"/libcudart\.so[.0-9]*$", l.strip()))
+stock = ctypes.CDLL(path).cudaStreamSynchronize
+stock.argtypes, stock.restype = [ctypes.c_void_p], ctypes.c_int
+h = s.cuda_stream
+
+
+def p50(fn, n=60):
+    t = []
+    for _ in range(n):
+        torch.cuda._sleep(200_000)
+        t0 = time.perf_counter()
+        assert fn() in (None, 0)
+        t.append(time.perf_counter() - t0)
+    return sorted(t)[n // 2]
+
+
+p50(lambda: stock(h), 10)
+a, b, a2 = p50(lambda: stock(h)), p50(s.synchronize), p50(lambda: stock(h))
+print(f"cuda-wait self-test: p50 wait {b * 1e6:.0f} us parked, {min(a, a2) * 1e6:.0f} us stock", file=sys.stderr)
+if b > min(a, a2) + 25e-6:
+    sys.exit("parked waits are not woken by the GPU's store")
+# Inside a stream capture a synchronize must fail exactly as the stock call does.
+raised = None
+try:
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        y = x * 3
+        try:
+            torch.cuda.current_stream().synchronize()
+        except RuntimeError as err:
+            raised = str(err)
+except RuntimeError:
+    pass
+if not raised or "capturing" not in raised:
+    sys.exit(f"synchronize during stream capture: {raised!r}")
+assert int((x * 2).sum().item()) == (1 << 20) * ((1 << 20) - 1)
+print("cuda-wait self-test: GPU waits ok", file=sys.stderr)
+"""
+
+
+cudawait_tested = "load test only, no GPU visible"
+
+
+def cudawait_selftest(so: Path) -> str | None:
+    """Preload the library into a fresh interpreter. With a GPU visible: results correct, every wait that had to block
+    parked on the GPU-written word (none fell back), the GPU's store wakes the park (median wait within 25 us of CUDA's
+    own spin), and a synchronize inside a stream capture fails as the stock call does."""
+    global cudawait_tested
+    env = dict(os.environ, LD_PRELOAD=str(so))
+    env.pop("VLLM_CUDA_WAIT_WFE", None)
+    try:
+        r = subprocess.run([sys.executable, "-c", CUDAWAIT_SELFTEST, str(so)], capture_output=True, text=True,
+                           timeout=180, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return repr(e)
+    err = r.stderr
+    if r.returncode != 0 or "cannot be preloaded" in err:
+        return f"self-test exit code {r.returncode}: {err.strip()[-300:] or '(no output)'}"
+    if "GPU waits ok" in err:
+        m = re.search(r"(\d+) waits, (\d+) had to block: (\d+) parked on a GPU-written word, (\d+) stock", err)
+        lat = re.search(r"p50 wait \d+ us parked, \d+ us stock", err)
+        if not m or int(m.group(3)) == 0 or int(m.group(3)) != int(m.group(2)) or int(m.group(4)) != 0:
+            return f"GPU waits did not all park: {(m.group(0) if m else err.strip()[-200:])}"
+        cudawait_tested = f"GPU: {m.group(0)}; {lat.group(0) if lat else ''}"
+        return None
+    return None if "load test only" in err else f"unexpected self-test output: {err.strip()[-200:]}"
+
+
+def cudawait_part() -> None:
+    so = ROOT / "vllm" / "gb10_cudawait.so"
+    entry = str(so)
+    listed = PRELOAD.is_file() and entry in PRELOAD.read_text().split()
+    if listed and so.is_file() and CUDAWAIT_MARK in so.read_bytes():
+        why = cudawait_selftest(so)
+        if why is not None:
+            # every process in this container preloads it: take it out, CUDA's own waits come back
+            try:
+                kept = [ln for ln in PRELOAD.read_text().splitlines() if ln.strip() != entry]
+                _atomic_write(PRELOAD, "".join(f"{ln}\n" for ln in kept).encode(), PRELOAD)
+            except OSError as e:
+                raise Fatal(f"cuda-wait: {so} is preloaded, fails its self-test ({why}) and could not be removed from "
+                            f"{PRELOAD}: {e!r}") from e
+            skip("cuda-wait", f"preloaded library failed its self-test and was removed from {PRELOAD}: {why}")
+            return
+        log(f"cuda-wait: already applied and self-tested ({so} in {PRELOAD}; {cudawait_tested})")
+        return
+    cc = first_tool(os.environ.get("CC"), "gcc", "cc", "clang")
+    if not cc:
+        skip("cuda-wait", "needs a C compiler; CUDA host waits stay stock")
+        return
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / so.name
+            r = run([cc, "-O2", "-Wall", "-shared", "-fPIC", "-o", str(out), str(MOD / "gb10_cudawait.c"), "-ldl",
+                     "-lpthread"], timeout=120)
+            if r.returncode != 0:
+                skip("cuda-wait", f"build failed: {r.stderr.strip()[:300]}")
+                return
+            why = cudawait_selftest(out)
+            if why is not None:
+                skip("cuda-wait", f"self-test failed: {why}")
+                return
+            _atomic_write(so, out.read_bytes(), out)
+        old = PRELOAD.read_text() if PRELOAD.is_file() else ""
+        if entry not in old.split():
+            if PRELOAD.is_file():
+                install(PRELOAD, (old.rstrip("\n") + "\n" if old.strip() else "").encode() + f"{entry}\n".encode())
+            else:
+                PRELOAD.write_text(f"{entry}\n")
+                PRELOAD.chmod(0o644)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        skip("cuda-wait", repr(e))
+        return
+    log(f"cuda-wait: applied and self-tested ({so} in {PRELOAD}; {cudawait_tested}; VLLM_CUDA_WAIT_WFE=0 to opt out)")
+
+
 def main() -> int:
     if platform.machine() != "aarch64":
         log(f"{platform.machine()} host: nothing to do")
@@ -386,8 +613,14 @@ def main() -> int:
     if spinloop_part():
         slice_part()
         env_default_part()
+        reply_wait_part()
     else:
-        log("shm-slice and spinloop-default not applied because the spinloop extension is stock")
+        log("shm-slice, spinloop-default and reply-wait not applied because the spinloop extension is stock")
+    cudawait_part()
+    if os.environ.get("VLLM_ENABLE_ROCE_ALLREDUCE", "0") != "1":
+        log("note: VLLM_ENABLE_ROCE_ALLREDUCE is not 1 in the mod's environment (a recipe's env: is only exported at "
+            "launch). If the server runs without it, NCCL carries the tensor-parallel collectives on a multi-node "
+            "world and its proxy thread polls for as long as each one runs; no part of this mod parks it")
     if skipped:
         log(f"done with skipped parts: {', '.join(skipped)}")
         return 1 if STRICT else 0
