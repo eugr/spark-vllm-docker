@@ -40,7 +40,7 @@ The vLLM order is:
 13. [#65182](https://github.com/vllm-project/vllm/pull/65182): reuse MRV2's
     persistent Mamba2 aligned state indices and accepted-token buffers as CUDA
     graph inputs, avoiding redundant metadata copies. Frozen at
-    `ba6de8e9da23fd9b317efc3ccbe549dcfb6b7989`, with upstream aliasing tests.
+    `445382b464ad8c75989da4503847412e24ed86a6`, with upstream aliasing tests.
 14. Gather MLA prefill queries before latent expansion under decode context
     parallelism. Set `mla_dcp_query_gather_min_tokens` to a positive threshold
     to enable it. The default is zero. [vLLM #66906](https://github.com/vllm-project/vllm/pull/66906)

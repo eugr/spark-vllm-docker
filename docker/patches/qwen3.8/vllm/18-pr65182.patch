@@ -1,7 +1,7 @@
 Subject: [PATCH] [PR #65182] Fuse Mamba2 aligned metadata CUDA graph inputs
 Upstream-PR: https://github.com/vllm-project/vllm/pull/65182
-Upstream-Commit: ba6de8e9da23fd9b317efc3ccbe549dcfb6b7989
-Integration-Base: e4ac319d203f3dad675d71b0b36e35e293ec291f
+Upstream-Commit: 445382b464ad8c75989da4503847412e24ed86a6
+Integration-Base: 77b42a28490136bfc7743b2f2a09764b60b2e26d
 
 diff --git a/tests/v1/worker/test_mamba_hybrid_model_state.py b/tests/v1/worker/test_mamba_hybrid_model_state.py
 index e483da20f5a5219978812e85dfa6e9a4e329eef5..d093416803a2ef55fadbef78f291aca3ea09b423 100644
@@ -279,10 +279,10 @@ index c9c246095a0df8d40c7ba4dbea98ee6b384e1bf9..862d616bc9da17ce5941c9794f68021e
          assert chunk_size is not None, (
              "chunk_size needs to be set in the model config for Mamba2 models"
 diff --git a/vllm/v1/attention/backends/mamba_attn.py b/vllm/v1/attention/backends/mamba_attn.py
-index 035c70ae20df9fbc1cfcecc7a6e1faecd60f9927..77ac3f4ee4bb0e9100349b1539c35e3cd8f22455 100644
+index c5bdbd4807fd9c9331dbe5dff8df1f3c7a3a84d2..65dec22b27fc5afd69df615b3f0d34907bb538e4 100644
 --- a/vllm/v1/attention/backends/mamba_attn.py
 +++ b/vllm/v1/attention/backends/mamba_attn.py
-@@ -211,6 +211,33 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
+@@ -209,6 +209,33 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
          if self.use_spec_decode:
              self.supports_update_block_table = False
  
@@ -316,7 +316,7 @@ index 035c70ae20df9fbc1cfcecc7a6e1faecd60f9927..77ac3f4ee4bb0e9100349b1539c35e3c
      def build_for_cudagraph_capture(
          self, common_attn_metadata: CommonAttentionMetadata
      ) -> M:
-@@ -487,13 +514,15 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
+@@ -485,13 +512,15 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
          is_flush_d = None
          replayssm_scratch = None
  
@@ -339,7 +339,7 @@ index 035c70ae20df9fbc1cfcecc7a6e1faecd60f9927..77ac3f4ee4bb0e9100349b1539c35e3c
  
          if state_indices_tensor.dim() == 1:
              state_indices_tensor = state_indices_tensor.unsqueeze(-1)
-@@ -617,18 +646,27 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
+@@ -615,18 +644,27 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
              and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
          ):
              padded_bs = metadata.num_reqs
@@ -373,7 +373,7 @@ index 035c70ae20df9fbc1cfcecc7a6e1faecd60f9927..77ac3f4ee4bb0e9100349b1539c35e3c
                  num_accepted_tokens = self.decode_num_accepted_tokens[:padded_bs]
                  num_accepted_tokens[metadata.num_decodes :] = (
                      1  # pad with 1st slot index
-@@ -683,13 +721,15 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
+@@ -681,13 +719,15 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
          blk_table: torch.Tensor,
          slot_mapping: torch.Tensor,
      ) -> M:
