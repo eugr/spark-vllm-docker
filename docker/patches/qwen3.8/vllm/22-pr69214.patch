@@ -1,13 +1,13 @@
 Subject: [PATCH] [PR #69214] Add Dory-1.5 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
-Upstream-Commit: 32a8447fc1d8ca022092d50789e058cf3f66854b
-Integration-Base: 08c497efa9a5213f2903670655f040977ba03fbd
+Upstream-Commit: 11630b031522085f8cd09b83172b9f6204511acb
+Integration-Base: 08c86d27333cce0d8ac73c587e562394bf1ae0be
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index 109a41605e61c1c07b209768c47391c133851f5e..58f19c34b0936d68116bfc22aa2b405ad5df3d3b 100644
+index c916bee0f59c5528758c193f35db6fafb74321f1..d956dcf3d68c2c6ec13a7ca18c4eb0101204becc 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -230,6 +230,34 @@ steps:
+@@ -236,6 +236,34 @@ steps:
        - pytest -v -s models/hy_v4/test_flash_dp_config.py
        - pytest -v -s models/test_dsv4_mono_decode.py
  
@@ -42,7 +42,7 @@ index 109a41605e61c1c07b209768c47391c133851f5e..58f19c34b0936d68116bfc22aa2b405a
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -649,6 +677,8 @@ steps:
+@@ -651,6 +679,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
@@ -51,7 +51,7 @@ index 109a41605e61c1c07b209768c47391c133851f5e..58f19c34b0936d68116bfc22aa2b405a
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -686,6 +716,8 @@ steps:
+@@ -688,6 +718,8 @@ steps:
        models/test_dspark_mla.py
        models/transformers/test_layer_registry.py
        models/test_dory.py
@@ -61,10 +61,10 @@ index 109a41605e61c1c07b209768c47391c133851f5e..58f19c34b0936d68116bfc22aa2b405a
        models/test_alice_ai_config.py
        models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index 296c2b1900afa7427acd6e636842b87389c3eb8c..4c631e92e75964987b54e057b9a28640c794be76 100644
+index 6dea314aa453ea54c299327f870ef24f198db302..57c46c045f8f2469904569c485e1dac455eead57 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
-@@ -404,6 +404,7 @@ th {
+@@ -402,6 +402,7 @@ th {
  | `DeepseekV4ForCausalLM` | DeepSeek-V4 | `deepseek-ai/DeepSeek-V4-Flash`, `deepseek-ai/DeepSeek-V4-Pro`, etc. | | ✅︎ |
  | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
@@ -404,10 +404,10 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index 535ae66686c3a8462c7b58d9cbd8412458be864c..b43d8976f7bdda65f9f65fa7401adbab8808ca2e 100644
+index 28c2d094806eb4dffd10941d2e27ad7f4eb6bcfb..ff3391303937395469a3a72f941b5ed9d2bed9f2 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
-@@ -278,6 +278,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
+@@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
              "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
          },
      ),
@@ -930,10 +930,10 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +    config.save_pretrained(tmp_path)
 +    assert Dory1_5Config.from_pretrained(tmp_path).per_tensor_quantization == marker
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
-index a655203648e8fab3067761d2b78b861e75f545da..6f4c633d133c4a2d0fde3bb057fe2411cef86e69 100644
+index 4c5edb975e46b29b039338372709a3ab5658d2e3..07b92f3806c440f12ac0d49c436009c1ad7d760e 100644
 --- a/vllm/config/compilation.py
 +++ b/vllm/config/compilation.py
-@@ -989,6 +989,7 @@ class CompilationConfig:
+@@ -981,6 +981,7 @@ class CompilationConfig:
          "vllm::qwen4_exp_qsa_prepare_with_output",
          "vllm::linear_attention",
          "vllm::qwen_gdn_attention_core",
@@ -1764,10 +1764,10 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    mutates_args=["core_attn_out"],
 +)
 diff --git a/vllm/model_executor/layers/mamba/mamba_utils.py b/vllm/model_executor/layers/mamba/mamba_utils.py
-index b98021e63b79846d0735937dfded8331d6fd04d1..b62e0e13d8e0752b3485251a50ddbdc5694283b3 100644
+index b734c8fcd64f83180abefb83ac18136ce6f62b06..2cd0de1e5c480b860c4b8aab8924543e16dd3cd4 100644
 --- a/vllm/model_executor/layers/mamba/mamba_utils.py
 +++ b/vllm/model_executor/layers/mamba/mamba_utils.py
-@@ -320,6 +320,34 @@ class MambaStateShapeCalculator:
+@@ -294,6 +294,34 @@ class MambaStateShapeCalculator:
              (local_v_heads, replayssm_buffer_len),
          )
  
@@ -4036,10 +4036,10 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        self.model.build_loop_tables()
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index 5abf52e2e55aeffb0aa1edf37064789c207476af..c27849066a908cc89e0a346aafbe1524a959ad3b 100644
+index ac719189e1d046d263b5f707870ad9974741c9a7..330508d940b9962c2fd482fe9981a78f8e8bc894 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
-@@ -100,6 +100,7 @@ _TEXT_GENERATION_MODELS = {
+@@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
      "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
      "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
      "DoryForCausalLM": ("dory", "DoryForCausalLM"),
@@ -4048,7 +4048,7 @@ index 5abf52e2e55aeffb0aa1edf37064789c207476af..c27849066a908cc89e0a346aafbe1524
      "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
      "ExaoneMoeForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index 2d947e79c7356d3727d0d53445aa9bed3d3a3d0f..ab1ee3561f62e7aea3589ec810f167269be5f737 100644
+index dfc66e28a60bfbffa41c58aeefe40fa1fb8a513e..2e6269e027c8659bc98d5d22c153b8a247cb7b25 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
 @@ -190,6 +190,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
@@ -4060,7 +4060,7 @@ index 2d947e79c7356d3727d0d53445aa9bed3d3a3d0f..ab1ee3561f62e7aea3589ec810f16726
      k3_dspark="K3DSparkConfig",
      funaudiochat="FunAudioChatConfig",
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
-index 675a430104333abc901d7bbb35708e7ae74dab51..2122fc93c4bd6df88b230a3c04cf6165861d99f0 100644
+index 0127af9145c5c66383a34d0da3d9ba057c802093..a7f75f21ce4c39192971c7805bd6e5d5c4fcace8 100644
 --- a/vllm/transformers_utils/configs/__init__.py
 +++ b/vllm/transformers_utils/configs/__init__.py
 @@ -28,6 +28,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
@@ -4071,7 +4071,7 @@ index 675a430104333abc901d7bbb35708e7ae74dab51..2122fc93c4bd6df88b230a3c04cf6165
      "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
      "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
      "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
-@@ -107,6 +108,7 @@ __all__ = [
+@@ -108,6 +109,7 @@ __all__ = [
      "DeepseekVLV2Config",
      "DeepseekV3Config",
      "DoryConfig",
@@ -4228,10 +4228,10 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +            return cache_salt
 +        return json.dumps((self.model_type, num_loops, cache_salt))
 diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
-index 2fb092b0584daa524cf83a4b5c9a18ee14f9be38..cf82222d943319202a2af22a2e25626cc4d4a7de 100644
+index 2c4cb51821b907e86ac9ef49dc9a9f5c478f6362..866a7ca0caf3ab5d5b83056c528c74768bada67e 100644
 --- a/vllm/v1/attention/backends/gdn_attn.py
 +++ b/vllm/v1/attention/backends/gdn_attn.py
-@@ -127,6 +127,9 @@ class GDNAttentionMetadata:
+@@ -165,6 +165,9 @@ class GDNAttentionMetadata:
          None  # shape: [batch - num_spec_decodes + 1,]
      )
  
@@ -4241,7 +4241,7 @@ index 2fb092b0584daa524cf83a4b5c9a18ee14f9be38..cf82222d943319202a2af22a2e25626c
      spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
      non_spec_state_indices_tensor: torch.Tensor | None = (
          None  # shape: [batch - num_spec_decodes,]
-@@ -786,6 +789,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+@@ -832,6 +835,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
              aiter_prefill_metadata=aiter_prefill_metadata,
              spec_query_start_loc=spec_query_start_loc,
              non_spec_query_start_loc=non_spec_query_start_loc,
@@ -4252,10 +4252,10 @@ index 2fb092b0584daa524cf83a4b5c9a18ee14f9be38..cf82222d943319202a2af22a2e25626c
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index b1085193f44868f74a23bf0330ec803d0af22c0c..2ce323fd216ac246c1ba5d27b975dbe639729b79 100644
+index 01348c27ff5db08486baf87278254cfd8821dac3..4d2c46e5722e6d8d83a4e0094b51e6633f96fcd2 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1313,6 +1313,17 @@ class EngineCore:
+@@ -1326,6 +1326,17 @@ class EngineCore:
                  warn_watermarking_override()
              params.watermarking = True
  
@@ -4274,7 +4274,7 @@ index b1085193f44868f74a23bf0330ec803d0af22c0c..2ce323fd216ac246c1ba5d27b975dbe6
          req = Request.from_engine_core_request(
              request, self.request_block_hasher, frontend_hashes
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index 192a041f9c18e42bf49ed7d1bb0aa261255d9e10..171c52fa7455395de72821b20849feea0b00516f 100644
+index 78b418b515bb6c2b1621a4080de322edc29a8b26..361c0d9caee3bb1eb0cf0c56ff887dab3181842d 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
 @@ -191,6 +191,12 @@ class InputProcessor:
@@ -4291,10 +4291,10 @@ index 192a041f9c18e42bf49ed7d1bb0aa261255d9e10..171c52fa7455395de72821b20849feea
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index 52243d4978bbcd81871804533315882ddcf9a1c9..001b290edd926462e9e01ef588b9bd4eefcb2e99 100644
+index d06651278d08a9b308f93a3f30e60c74e56ccfbe..1d095b206f124f75c5a7284e78252fd65d3af5cf 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
-@@ -660,11 +660,22 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -652,11 +652,22 @@ class ModelCudaGraphManager(CudaGraphManager):
              varlen_decode=varlen_decode,
              ubatch_runner=ubatch_runner,
          )
@@ -4317,7 +4317,7 @@ index 52243d4978bbcd81871804533315882ddcf9a1c9..001b290edd926462e9e01ef588b9bd4e
      def capture(
          self,
          model: nn.Module,
-@@ -680,6 +691,7 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -672,6 +683,7 @@ class ModelCudaGraphManager(CudaGraphManager):
          progress_bar_desc: str = "Capturing CUDA graphs",
      ) -> None:
          """Capture CUDA graphs for model forward pass."""
@@ -4325,7 +4325,7 @@ index 52243d4978bbcd81871804533315882ddcf9a1c9..001b290edd926462e9e01ef588b9bd4e
          self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
          if self.use_breakable_cg:
              self.init_breakable_cg_runner(model)
-@@ -856,12 +868,22 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -860,12 +872,22 @@ class ModelCudaGraphManager(CudaGraphManager):
  
              return forward_fn
  
@@ -4349,7 +4349,7 @@ index 52243d4978bbcd81871804533315882ddcf9a1c9..001b290edd926462e9e01ef588b9bd4e
          super().run_fullgraph(desc)
          if not self.is_last_pp_rank:
              assert self.intermediate_tensors is not None
-@@ -1084,6 +1106,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
+@@ -1088,6 +1110,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
              # they share the global pool at runtime, so the overlap is not
              # double-counted.
              num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
