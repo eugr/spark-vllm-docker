@@ -358,14 +358,17 @@ class PatchSeriesTests(unittest.TestCase):
                            and n.name == "QSARawKeyCache")
         method = next(n for n in cache_class.body if isinstance(n, ast.FunctionDef)
                       and n.name == "get_kv_cache_config")
+        align_method = next(n for n in cache_class.body if isinstance(n, ast.FunctionDef)
+                            and n.name == "get_block_size_alignment")
         selected = [n for n in tree.body if (
             isinstance(n, ast.FunctionDef) and n.name == "qsa_ring_capacity"
             or isinstance(n, ast.Assign)
             and any(isinstance(t, ast.Name) and t.id == "QSA_RING_MAX_WIDENING"
                     for t in n.targets)
         )]
-        module = ast.Module(body=selected + [method], type_ignores=[])
+        module = ast.Module(body=selected + [align_method, method], type_ignores=[])
         namespace = {
+            "next_power_of_2": lambda n: 1 << (n - 1).bit_length(),
             "cdiv": lambda a, b: (a + b - 1) // b,
             "logger": SimpleNamespace(info_once=Mock()),
             "VllmConfig": object, "KVCacheLayerConfig": object,
@@ -400,6 +403,13 @@ class PatchSeriesTests(unittest.TestCase):
                     cache, SimpleNamespace(num_speculative_tokens=13),
                 )
         self.assertEqual(namespace["qsa_ring_capacity"](4, 5, 848), 16)
+        # The planner aligns the shared block before the raw cache chooses its divisor.
+        config = SimpleNamespace(num_speculative_tokens=13)
+        alignment = namespace["get_block_size_alignment"](cache, config)
+        self.assertEqual(alignment, 32)
+        cache.cache_config.block_size = 27 * alignment
+        spec = namespace["get_kv_cache_config"](cache, config).spec
+        self.assertEqual(spec.block_size, 24)
         result = self.apply()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Already present", result.stdout)

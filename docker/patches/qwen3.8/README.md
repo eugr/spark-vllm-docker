@@ -76,6 +76,14 @@ upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
 
+The December 2 regular stack was checked on vLLM
+`44693d5111dff8a720b76311e4d81f28cb56be1d` and FlashInfer
+`7d7a8146674b7f3cd507b3d8cf0f3a8bdd3d25b5`. Patch 05 tracks #54912 at
+`83eb5568c0d8048ac33ff97ace373fdcecaeac65`. The upstream QSA planner
+aligns the shared attention block to a multiple of the power-of-two raw ring
+size. The backport then chooses the smallest bounded whole-group ring that
+divides the planned block.
+
 The November 30 regular target `18936e9e24c777ca476bc1612e297f337688f503`
 includes [#65182](https://github.com/vllm-project/vllm/pull/65182) at
 `1687c2e0aa82f1aa384c2ca47212918486380906`. The full patch, including
