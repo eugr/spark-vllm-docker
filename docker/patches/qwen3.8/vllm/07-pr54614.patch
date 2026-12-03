@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #54614] [Kernel] Dynamic NVFP4 W4A4/W4A16 selection with sh
 Upstream-PR: https://github.com/vllm-project/vllm/pull/54614
 Upstream-Commit: 5feaedcf9b4fa18d9e0b817153d681bededdd4d9
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: b409a4f0d787fdddb75ec2e8ddb6dfcfd36235b7
+Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
 
 Preserve upstream's removal of the batch-invariant W4A16 test and its imports.
 Keep DeepSeek indexer autotuning alongside dynamic NVFP4 logits warmup.
@@ -767,7 +767,7 @@ index ba069dbad1767a29caebb9fa818b1f2e59852f7e..57fd844ec86701d4ff5d309835056a6f
 +    if not supported:
 +        assert "flashinfer_cutlass" in reason
 diff --git a/tests/model_executor/test_flashinfer_autotune_warmup.py b/tests/model_executor/test_flashinfer_autotune_warmup.py
-index f6c2aaed951ccd95cf899a3d932c064e1363d656..2d44445041ad31b9aee745cfd07c611507e888ce 100644
+index 6909164e7e8f6b1739fab9e85f4a71e364efcb17..0ed94948a8c50b03bed5463c442ef9aa218af998 100644
 --- a/tests/model_executor/test_flashinfer_autotune_warmup.py
 +++ b/tests/model_executor/test_flashinfer_autotune_warmup.py
 @@ -176,11 +176,12 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
@@ -784,10 +784,12 @@ index f6c2aaed951ccd95cf899a3d932c064e1363d656..2d44445041ad31b9aee745cfd07c6115
              model_config=None,
              attention_config=SimpleNamespace(hisparse_config=None),
              parallel_config=SimpleNamespace(
-@@ -845,3 +846,69 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
-     assert key(2, "1", routed=False) == key(2, "0", routed=False)
-     sim = "uniform_random"
-     assert key(2, "1", routed=True, sim=sim) == key(2, "0", routed=True, sim=sim)
+@@ -893,3 +894,71 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+     elastic_a = config(**elastic, use_async=False)
+     elastic_b = config(**elastic, use_async=False, step_interval=9999)
+     assert key(elastic_a) == key(elastic_b)
++
++
 +@pytest.mark.parametrize(
 +    "linear_cutoff,silu_cutoff,max_tokens,expected",
 +    [

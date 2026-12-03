@@ -1,74 +1,76 @@
-Subject: [PATCH] [PR #69214] Add Dory-1.5 model support
+Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
-Upstream-Commit: 11630b031522085f8cd09b83172b9f6204511acb
-Integration-Base: 08c86d27333cce0d8ac73c587e562394bf1ae0be
+Upstream-Commit: b5d69c85348dc273579da3d71302077375315d24
+Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index c916bee0f59c5528758c193f35db6fafb74321f1..d956dcf3d68c2c6ec13a7ca18c4eb0101204becc 100644
+index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a87630212 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -236,6 +236,34 @@ steps:
-       - pytest -v -s models/hy_v4/test_flash_dp_config.py
-       - pytest -v -s models/test_dsv4_mono_decode.py
+@@ -239,6 +239,36 @@ steps:
+       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
+       - pytest -v -s tests/models/test_dsv4_mono_decode.py
  
-+- label: ":nvidia: (H100) Dory1.5 inference"
-+  key: dory1-5-inference
++- label: ":nvidia: (H100) Dory2.0 inference"
++  key: dory2-inference
 +  timeout_in_minutes: 60
 +  device: h100
 +  source_file_dependencies:
-+  - vllm/model_executor/models/dory1_5.py
++  - vllm/model_executor/models/dory2.py
 +  - vllm/model_executor/models/nemotron_h.py
 +  - vllm/model_executor/kernels/linear/mxfp8/marlin.py
 +  - vllm/model_executor/kernels/linear/nvfp4/marlin.py
-+  - vllm/transformers_utils/configs/dory1_5.py
++  - vllm/transformers_utils/configs/dory2.py
 +  - vllm/model_executor/layers/mamba/
-+  - tests/models/test_dory1_5.py
++  - tests/models/test_dory2.py
 +  - vllm/v1/engine/core.py
 +  - vllm/v1/engine/input_processor.py
 +  - vllm/v1/worker/gpu/cudagraph_utils.py
 +  - vllm/v1/worker/gpu/model_states/interface.py
 +  - vllm/v1/attention/backends/gdn_attn.py
++  working_dir: "/vllm-workspace/"
 +  commands:
-+    - pytest -v -s models/test_dory1_5.py -m "not slow_test"
++    - pytest -v -s tests/models/test_dory2.py -m "not slow_test"
 +
-+- label: ":nvidia: (H100) [Nightly] Dory1.5 inference"
-+  key: dory1-5-inference-nightly
++- label: ":nvidia: (H100) [Nightly] Dory2.0 inference"
++  key: dory2-inference-nightly
 +  optional: true
 +  timeout_in_minutes: 60
 +  device: h100
++  working_dir: "/vllm-workspace/"
 +  commands:
-+    - pytest -v -s models/test_dory1_5.py
++    - pytest -v -s tests/models/test_dory2.py
 +
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -651,6 +679,8 @@ steps:
+@@ -665,6 +695,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
-+  - tests/models/test_dory1_5.py
-+  - tests/transformers_utils/test_dory1_5_config.py
++  - tests/models/test_dory2.py
++  - tests/transformers_utils/test_dory2_config.py
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -688,6 +718,8 @@ steps:
-       models/test_dspark_mla.py
-       models/transformers/test_layer_registry.py
-       models/test_dory.py
-+      models/test_dory1_5.py::test_loop_table_reload_preserves_captured_storage
-+      transformers_utils/test_dory1_5_config.py
-       models/test_alice_ai.py
-       models/test_alice_ai_config.py
-       models/test_indexer_logits_dtype_config.py
+@@ -703,6 +735,8 @@ steps:
+       tests/models/test_dspark_mla.py
+       tests/models/transformers/test_layer_registry.py
+       tests/models/test_dory.py
++      tests/models/test_dory2.py::test_loop_table_reload_preserves_captured_storage
++      tests/transformers_utils/test_dory2_config.py
+       tests/models/test_alice_ai.py
+       tests/models/test_alice_ai_config.py
+       tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index 6dea314aa453ea54c299327f870ef24f198db302..57c46c045f8f2469904569c485e1dac455eead57 100644
+index e8b34fa5714785f89c58ee8680ca33f3055418da..0626a178d6c42596e64fd3542d624b9a87925e6d 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
 @@ -402,6 +402,7 @@ th {
  | `DeepseekV4ForCausalLM` | DeepSeek-V4 | `deepseek-ai/DeepSeek-V4-Flash`, `deepseek-ai/DeepSeek-V4-Pro`, etc. | | ✅︎ |
  | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
-+| `Dory1_5ForCausalLM` | Dory1.5 | `nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-NVFP4` | | |
++| `Dory2ForCausalLM` | Dory2.0 | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` | | |
  | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
  | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
  | `ExaoneMoeForCausalLM` | K-EXAONE, K-EXAONE-2 | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`, etc. | | |
@@ -404,15 +406,15 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index 28c2d094806eb4dffd10941d2e27ad7f4eb6bcfb..ff3391303937395469a3a72f941b5ed9d2bed9f2 100644
+index 1853370736149dfb243ac7e3d8463b15da10f9f0..6002f441d7ebfdcc637acfa965eb7c24fc933aef 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
 @@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
              "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
          },
      ),
-+    "Dory1_5ForCausalLM": _HfExamplesInfo(
-+        "nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-BF16",
++    "Dory2ForCausalLM": _HfExamplesInfo(
++        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
 +        use_original_num_layers=True,
 +        max_model_len=128,
 +        hf_overrides={
@@ -427,11 +429,11 @@ index 28c2d094806eb4dffd10941d2e27ad7f4eb6bcfb..ff3391303937395469a3a72f941b5ed9
      "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
      "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
      "ExaoneForCausalLM": _HfExamplesInfo(
-diff --git a/tests/models/test_dory1_5.py b/tests/models/test_dory1_5.py
+diff --git a/tests/models/test_dory2.py b/tests/models/test_dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff0397e269d1b
+index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a43b45210
 --- /dev/null
-+++ b/tests/models/test_dory1_5.py
++++ b/tests/models/test_dory2.py
 @@ -0,0 +1,370 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -442,19 +444,19 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +
 +from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 +from vllm.exceptions import VLLMValidationError
-+from vllm.model_executor.models.dory1_5 import (
-+    Dory1_5LoopConditioning,
-+    Dory1_5LoopSeam,
++from vllm.model_executor.models.dory2 import (
++    Dory2LoopConditioning,
++    Dory2LoopSeam,
 +)
-+from vllm.transformers_utils.configs.dory1_5 import (
-+    Dory1_5Config,
++from vllm.transformers_utils.configs.dory2 import (
++    Dory2Config,
 +)
 +
 +
 +@pytest.mark.parametrize("seam", [False, True])
 +@torch.no_grad()
 +def test_loop_table_reload_preserves_captured_storage(seam):
-+    config = Dory1_5Config(
++    config = Dory2Config(
 +        hidden_size=8,
 +        loop_conditioning_hidden_size=4,
 +        loop_adapter_rank=0,
@@ -462,7 +464,7 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +    )
 +    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
 +        module = (
-+            Dory1_5LoopSeam(config) if seam else Dory1_5LoopConditioning(config, "test")
++            Dory2LoopSeam(config) if seam else Dory2LoopConditioning(config, "test")
 +        )
 +    steps = [0, 1, 0, 1, 2]
 +    conds = [torch.randn(4) for _ in steps]
@@ -502,8 +504,8 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +    """Last-loop attention must retain independent GDP state through decoding."""
 +    from vllm import SamplingParams
 +
-+    Dory1_5Config(
-+        architectures=["Dory1_5ForCausalLM"],
++    Dory2Config(
++        architectures=["Dory2ForCausalLM"],
 +        vocab_size=64,
 +        hidden_size=128,
 +        intermediate_size=256,
@@ -586,7 +588,7 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +        for count in (1, 2, 3)
 +    ]
 +    with vllm_runner(
-+        f"nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-{precision}",
++        f"nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-{precision}",
 +        dtype="bfloat16",
 +        max_model_len=512,
 +        max_num_seqs=4,
@@ -617,7 +619,7 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +        )
 +
 +    with vllm_runner(
-+        f"nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-{precision}",
++        f"nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-{precision}",
 +        dtype="bfloat16",
 +        max_model_len=512,
 +        max_num_seqs=4,
@@ -663,7 +665,7 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +        )
 +
 +    with vllm_runner(
-+        "nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-BF16",
++        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
 +        dtype="bfloat16",
 +        max_model_len=1024,
 +        max_num_seqs=2,
@@ -738,7 +740,7 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +    ],
 +)
 +def test_packed_loader_rejects_inconsistent_tensors(case, match):
-+    from vllm.model_executor.models.dory1_5 import _load_per_matrix_weights
++    from vllm.model_executor.models.dory2 import _load_per_matrix_weights
 +
 +    module = torch.nn.Linear(16, 8, dtype=torch.bfloat16)
 +    tensors = [(name, torch.ones_like(p)) for name, p in module.named_parameters()]
@@ -771,12 +773,12 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +    import json
 +
 +    from vllm.config import ModelConfig
-+    from vllm.model_executor.models.dory1_5 import (
-+        Dory1_5ForCausalLM,
++    from vllm.model_executor.models.dory2 import (
++        Dory2ForCausalLM,
 +    )
 +
-+    Dory1_5Config(
-+        architectures=["Dory1_5ForCausalLM"],
++    Dory2Config(
++        architectures=["Dory2ForCausalLM"],
 +        vocab_size=64,
 +        hidden_size=128,
 +        intermediate_size=256,
@@ -802,12 +804,12 @@ index 0000000000000000000000000000000000000000..842043ce54a75f86b18ee4f9708ff039
 +        )
 +    )
 +    with set_current_vllm_config(config), pytest.raises(ValueError, match=match):
-+        Dory1_5ForCausalLM(vllm_config=config)
-diff --git a/tests/transformers_utils/test_dory1_5_config.py b/tests/transformers_utils/test_dory1_5_config.py
++        Dory2ForCausalLM(vllm_config=config)
+diff --git a/tests/transformers_utils/test_dory2_config.py b/tests/transformers_utils/test_dory2_config.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b2134b48392d
+index 0000000000000000000000000000000000000000..21e9280e0d73f4d11648f79190932657bc044ad9
 --- /dev/null
-+++ b/tests/transformers_utils/test_dory1_5_config.py
++++ b/tests/transformers_utils/test_dory2_config.py
 @@ -0,0 +1,120 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -822,21 +824,21 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +from vllm.config import ModelConfig, ParallelConfig
 +from vllm.exceptions import VLLMValidationError
 +from vllm.transformers_utils.config import get_config
-+from vllm.transformers_utils.configs.dory1_5 import (
-+    Dory1_5Config,
++from vllm.transformers_utils.configs.dory2 import (
++    Dory2Config,
 +)
 +
 +
 +@pytest.mark.parametrize("cache_mode", ["per_loop", "last_loop"])
-+def test_dory1_5_native_config_roundtrip_and_hybrid_layout(tmp_path, cache_mode):
-+    original = Dory1_5Config(
-+        architectures=["Dory1_5ForCausalLM"],
++def test_dory2_native_config_roundtrip_and_hybrid_layout(tmp_path, cache_mode):
++    original = Dory2Config(
++        architectures=["Dory2ForCausalLM"],
 +        recurrent_kv_cache_mode=cache_mode,
 +    )
 +    original.save_pretrained(tmp_path)
 +    restored = get_config(tmp_path, trust_remote_code=False)
-+    assert isinstance(restored, Dory1_5Config)
-+    assert Dory1_5Config.from_dict(restored.to_dict()).to_dict() == restored.to_dict()
++    assert isinstance(restored, Dory2Config)
++    assert Dory2Config.from_dict(restored.to_dict()).to_dict() == restored.to_dict()
 +    assert restored.layer_types == original.layer_types
 +    model = ModelConfig(
 +        model=str(tmp_path),
@@ -853,8 +855,8 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +    assert model.get_num_layers_by_block_type(parallel, "linear_attention") == 23
 +
 +
-+def test_dory1_5_accepts_hf_special_token_types():
-+    config = Dory1_5Config(eos_token_id=[11, 12], bos_token_id=None, pad_token_id=None)
++def test_dory2_accepts_hf_special_token_types():
++    config = Dory2Config(eos_token_id=[11, 12], bos_token_id=None, pad_token_id=None)
 +    assert config.eos_token_id == [11, 12]
 +    assert config.bos_token_id is None
 +    assert config.pad_token_id is None
@@ -868,14 +870,14 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +        ({"recurrent_kv_cache_mode": "last"}, "recurrent_kv_cache_mode"),
 +        ({"n_recurrent_layers": 22}, "partitions"),
 +        ({"layer_types": []}, "num_hidden_layers"),
-+        ({"layer_types": ["moe"] * 52}, "Dory1.5 layers"),
++        ({"layer_types": ["moe"] * 52}, "Dory2.0 layers"),
 +        ({"linear_num_key_heads": 7}, "divisible"),
 +        ({"head_dim": 0}, "dimensions"),
 +        ({"loop_conditioning_hidden_size": 255}, "must be even"),
 +        ({"hidden_act": "silu"}, "relu2"),
 +    ],
 +)
-+def test_dory1_5_rejects_incompatible_architecture(overrides, match):
++def test_dory2_rejects_incompatible_architecture(overrides, match):
 +    with pytest.raises(
 +        (
 +            ValueError,
@@ -884,18 +886,18 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +        ),
 +        match=match,
 +    ):
-+        Dory1_5Config(**overrides)
++        Dory2Config(**overrides)
 +
 +
 +@pytest.mark.parametrize("count", [True, False, 0, 5, "2", 2.0, None])
 +def test_request_loop_budget_rejects_invalid_counts(count):
-+    config = Dory1_5Config(n_recurrent_loops=4)
++    config = Dory2Config(n_recurrent_loops=4)
 +    with pytest.raises(VLLMValidationError, match="num_loops"):
 +        config.request_cache_salt({"num_loops": count}, "caller")
 +
 +
 +def test_request_cache_salt_preserves_default_and_isolates_budgets():
-+    config = Dory1_5Config(n_recurrent_loops=4)
++    config = Dory2Config(n_recurrent_loops=4)
 +    assert config.request_cache_salt(None, "caller") == "caller"
 +    assert config.request_cache_salt({"num_loops": 4}, "caller") == "caller"
 +    salts = {
@@ -921,14 +923,14 @@ index 0000000000000000000000000000000000000000..864dfb55440e1c17bac37ab79e70b213
 +    with pytest.raises(
 +        StrictDataclassClassValidationError, match="per_tensor_quantization"
 +    ):
-+        Dory1_5Config(per_tensor_quantization=marker).validate()
++        Dory2Config(per_tensor_quantization=marker).validate()
 +
 +
 +def test_per_tensor_quantization_roundtrip(tmp_path):
 +    marker = {"version": 1, "allocation": "quantization_allocation.json"}
-+    config = Dory1_5Config(per_tensor_quantization=marker)
++    config = Dory2Config(per_tensor_quantization=marker)
 +    config.save_pretrained(tmp_path)
-+    assert Dory1_5Config.from_pretrained(tmp_path).per_tensor_quantization == marker
++    assert Dory2Config.from_pretrained(tmp_path).per_tensor_quantization == marker
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
 index 4c5edb975e46b29b039338372709a3ab5658d2e3..07b92f3806c440f12ac0d49c436009c1ad7d760e 100644
 --- a/vllm/config/compilation.py
@@ -1764,11 +1766,11 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    mutates_args=["core_attn_out"],
 +)
 diff --git a/vllm/model_executor/layers/mamba/mamba_utils.py b/vllm/model_executor/layers/mamba/mamba_utils.py
-index b734c8fcd64f83180abefb83ac18136ce6f62b06..2cd0de1e5c480b860c4b8aab8924543e16dd3cd4 100644
+index a8046f09d27d757378f3b44118474c3e366bf992..00f7958c4a0530aa120dd16d748044d88f8c3546 100644
 --- a/vllm/model_executor/layers/mamba/mamba_utils.py
 +++ b/vllm/model_executor/layers/mamba/mamba_utils.py
-@@ -294,6 +294,34 @@ class MambaStateShapeCalculator:
-             (local_v_heads, replayssm_buffer_len),
+@@ -305,6 +305,34 @@ class MambaStateShapeCalculator:
+             (2,),
          )
  
 +    @classmethod
@@ -3121,16 +3123,16 @@ index 0000000000000000000000000000000000000000..7034790b537486b62f6466151c79856f
 +            out[t0:t1],
 +        )
 +    return out
-diff --git a/vllm/model_executor/models/dory1_5.py b/vllm/model_executor/models/dory1_5.py
+diff --git a/vllm/model_executor/models/dory2.py b/vllm/model_executor/models/dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c901a1fbf
+index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f949e464f
 --- /dev/null
-+++ b/vllm/model_executor/models/dory1_5.py
++++ b/vllm/model_executor/models/dory2.py
 @@ -0,0 +1,908 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-+"""Inference-only Dory1.5 model."""
++"""Inference-only Dory2.0 model."""
 +
 +import math
 +import types
@@ -3170,8 +3172,8 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +)
 +from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 +from vllm.sequence import IntermediateTensors
-+from vllm.transformers_utils.configs.dory1_5 import (
-+    Dory1_5Config,
++from vllm.transformers_utils.configs.dory2 import (
++    Dory2Config,
 +)
 +from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 +from vllm.v1.core.sched.output import NewRequestData
@@ -3191,7 +3193,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +QKV_PROJECTION_ROLES = ("q_proj", "k_proj", "v_proj")
 +
 +
-+class Dory1_5PackedMethod(LinearMethodBase):
++class Dory2PackedMethod(LinearMethodBase):
 +    kernel: "MarlinMxfp8LinearKernel | MarlinNvFp4LinearKernel"
 +
 +    def __init__(self, shape):
@@ -3199,7 +3201,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +
 +    def create_weights(self, *args, **kwargs):
 +        raise RuntimeError(
-+            "Dory1.5 packed weights are installed before checkpoint load"
++            "Dory2.0 packed weights are installed before checkpoint load"
 +        )
 +
 +    def process_weights_after_loading(self, layer):
@@ -3211,7 +3213,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return self.kernel.apply_weights(layer, x, bias)
 +
 +
-+class Dory1_5MxFp8Method(Dory1_5PackedMethod):
++class Dory2MxFp8Method(Dory2PackedMethod):
 +    def __init__(self, shape):
 +        super().__init__(shape)
 +        from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearLayerConfig
@@ -3222,7 +3224,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        self.kernel = MarlinMxfp8LinearKernel(Mxfp8LinearLayerConfig(shape))
 +
 +
-+class Dory1_5NvFp4Method(Dory1_5PackedMethod):
++class Dory2NvFp4Method(Dory2PackedMethod):
 +    def __init__(self, shape):
 +        super().__init__(shape)
 +        from vllm.model_executor.kernels.linear.nvfp4 import NvFp4LinearLayerConfig
@@ -3239,7 +3241,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        super().process_weights_after_loading(layer)
 +
 +
-+class Dory1_5PackedLinear(nn.Linear):
++class Dory2PackedLinear(nn.Linear):
 +    def forward(self, x):
 +        return self.quant_method.apply(self, x, self.bias)
 +
@@ -3250,14 +3252,14 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +    elements_per_byte: int
 +    weight_dtype: torch.dtype
 +    scale_dtype: torch.dtype
-+    method: type[Dory1_5PackedMethod]
++    method: type[Dory2PackedMethod]
 +    tensor_scale: bool = False
 +
 +
 +PACKED_FORMATS = {
-+    "MXFP8": PackedFormat(32, 1, torch.float8_e4m3fn, torch.uint8, Dory1_5MxFp8Method),
++    "MXFP8": PackedFormat(32, 1, torch.float8_e4m3fn, torch.uint8, Dory2MxFp8Method),
 +    "NVFP4": PackedFormat(
-+        16, 2, torch.uint8, torch.float8_e4m3fn, Dory1_5NvFp4Method, True
++        16, 2, torch.uint8, torch.float8_e4m3fn, Dory2NvFp4Method, True
 +    ),
 +}
 +
@@ -3292,7 +3294,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        )
 +    module.quant_method = spec.method((n, k))
 +    if isinstance(module, nn.Linear):
-+        module.__class__ = Dory1_5PackedLinear
++        module.__class__ = Dory2PackedLinear
 +
 +
 +class SplitProjection(nn.Module):
@@ -3324,22 +3326,22 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        vllm_config.parallel_config.tensor_parallel_size != 1
 +        or vllm_config.parallel_config.pipeline_parallel_size != 1
 +    ):
-+        raise ValueError("Dory1.5 packed weights require TP=PP=1")
++        raise ValueError("Dory2.0 packed weights require TP=PP=1")
 +    if vllm_config.model_config.dtype != torch.bfloat16:
-+        raise ValueError("Dory1.5 packed weights require --dtype bfloat16")
++        raise ValueError("Dory2.0 packed weights require --dtype bfloat16")
 +    if model.config.tie_word_embeddings:
-+        raise ValueError("Per-matrix Dory1.5 checkpoints require untied embeddings")
++        raise ValueError("Per-matrix Dory2.0 checkpoints require untied embeddings")
 +    allocation = get_hf_file_to_dict(
 +        marker["allocation"],
 +        vllm_config.model_config.model,
 +        revision=vllm_config.model_config.revision,
 +    )
 +    if allocation is None:
-+        raise ValueError("Dory1.5 quantization allocation file was not found")
++        raise ValueError("Dory2.0 quantization allocation file was not found")
 +    if not isinstance(allocation, dict) or not isinstance(
 +        allocation.get("formats"), dict
 +    ):
-+        raise ValueError("Dory1.5 quantization allocation requires a formats mapping")
++        raise ValueError("Dory2.0 quantization allocation requires a formats mapping")
 +    for i, layer in enumerate(model.model.layers):
 +        mixer = layer.mixer
 +        kind = model.config.layer_types[i]
@@ -3367,14 +3369,14 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        if fmt == "BF16":
 +            continue
 +        if fmt not in PACKED_FORMATS:
-+            raise ValueError(f"Unsupported Dory1.5 matrix format {fmt!r}: {name}")
++            raise ValueError(f"Unsupported Dory2.0 matrix format {fmt!r}: {name}")
 +        module = modules.get(mapped_name(model, name).rsplit(".", 1)[0])
 +        if (
 +            not name.endswith(".weight")
 +            or not isinstance(module, (nn.Linear, LinearBase, ParallelLMHead))
 +            or module.weight.ndim != 2
 +        ):
-+            raise ValueError(f"Dory1.5 can only pack linear matrix weights: {name}")
++            raise ValueError(f"Dory2.0 can only pack linear matrix weights: {name}")
 +        install_packed_linear(module, fmt)
 +
 +
@@ -3401,7 +3403,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +    return loaded
 +
 +
-+class Dory1_5Attention(nn.Module):
++class Dory2Attention(nn.Module):
 +    """Grouped-query attention without positional embeddings."""
 +
 +    def __init__(self, config, vllm_config, prefix, cache_prefixes):
@@ -3474,7 +3476,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +    return torch.cat([torch.cos(args), torch.sin(args)]).to(like.dtype)
 +
 +
-+class Dory1_5LoopConditioner(nn.Module):
++class Dory2LoopConditioner(nn.Module):
 +    """`(progress, budget) -> c`: sinusoidal embeddings, Linear, SiLU, Linear."""
 +
 +    def __init__(self, cond_dim: int) -> None:
@@ -3496,10 +3498,10 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        )
 +
 +
-+class Dory1_5LoopConditioning(nn.Module):
++class Dory2LoopConditioning(nn.Module):
 +    """Adaptive normalization and a gated low-rank adapter."""
 +
-+    def __init__(self, config: Dory1_5Config, prefix: str):
++    def __init__(self, config: Dory2Config, prefix: str):
 +        super().__init__()
 +        hidden, cond, rank = (
 +            config.hidden_size,
@@ -3552,10 +3554,10 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return hidden_states, gate
 +
 +
-+class Dory1_5LoopSeam(nn.Module):
++class Dory2LoopSeam(nn.Module):
 +    """Conditioned recurrent entry and exit."""
 +
-+    def __init__(self, config: Dory1_5Config):
++    def __init__(self, config: Dory2Config):
 +        super().__init__()
 +        hidden, cond = config.hidden_size, config.loop_conditioning_hidden_size
 +        self.hidden_size = hidden
@@ -3598,11 +3600,11 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return state + gate * (new_state - state)
 +
 +
-+class Dory1_5StateUpdate(nn.Module):
++class Dory2StateUpdate(nn.Module):
 +    """`state + sigmoid(W x + b) * softplus(base_alpha_raw) * (new - state)`, with
 +    `x` the loop input."""
 +
-+    def __init__(self, config: Dory1_5Config, prefix: str) -> None:
++    def __init__(self, config: Dory2Config, prefix: str) -> None:
 +        super().__init__()
 +        self.proj = ReplicatedLinear(
 +            config.hidden_size, config.hidden_size, bias=True, prefix=f"{prefix}.proj"
@@ -3617,7 +3619,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return state + beta * (new_state - state)
 +
 +
-+class Dory1_5DecoderLayer(nn.Module):
++class Dory2DecoderLayer(nn.Module):
 +    def __init__(self, config, vllm_config, prefix, layer_idx):
 +        super().__init__()
 +        self.layer_type = config.layer_types[layer_idx]
@@ -3638,7 +3640,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +                cache_prefixes=cache_prefixes,
 +            )
 +        elif self.layer_type == "full_attention":
-+            self.mixer = Dory1_5Attention(
++            self.mixer = Dory2Attention(
 +                config, vllm_config, f"{prefix}.mixer", cache_prefixes
 +            )
 +        else:
@@ -3650,7 +3652,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +                prefix=f"{prefix}.mixer",
 +            )
 +        self.loop_conditioning = (
-+            Dory1_5LoopConditioning(config, f"{prefix}.loop_conditioning")
++            Dory2LoopConditioning(config, f"{prefix}.loop_conditioning")
 +            if layer_idx >= n_in
 +            else None
 +        )
@@ -3694,7 +3696,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +
 +
 +@support_torch_compile
-+class Dory1_5InputBlock(nn.Module):
++class Dory2InputBlock(nn.Module):
 +    def __init__(self, *, vllm_config, prefix, model):
 +        super().__init__()
 +        self.embed_tokens = model.embed_tokens
@@ -3713,7 +3715,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +
 +
 +@support_torch_compile
-+class Dory1_5Loop(nn.Module):
++class Dory2Loop(nn.Module):
 +    def __init__(self, *, vllm_config, prefix, model, loop):
 +        super().__init__()
 +        config = model.config
@@ -3741,7 +3743,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +
 +
 +@support_torch_compile
-+class Dory1_5OutputBlock(nn.Module):
++class Dory2OutputBlock(nn.Module):
 +    def __init__(self, *, vllm_config, prefix, model):
 +        super().__init__()
 +        config = model.config
@@ -3755,7 +3757,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return self.norm(state)
 +
 +
-+class Dory1_5Stages(nn.Module):
++class Dory2Stages(nn.Module):
 +    """Separately compiled stages sharing physical weights and distinct loop caches."""
 +
 +    def __init__(self, model, vllm_config, prefix):
@@ -3771,17 +3773,17 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +                    **kwargs,
 +                )
 +
-+        self.input_block = stage(Dory1_5InputBlock, "dory1_5_input")
++        self.input_block = stage(Dory2InputBlock, "dory2_input")
 +        self.loops = nn.ModuleList(
 +            [
-+                stage(Dory1_5Loop, f"dory1_5_loop_{i}", loop=i)
++                stage(Dory2Loop, f"dory2_loop_{i}", loop=i)
 +                for i in range(model.config.n_recurrent_loops)
 +            ]
 +        )
-+        self.output_block = stage(Dory1_5OutputBlock, "dory1_5_output")
++        self.output_block = stage(Dory2OutputBlock, "dory2_output")
 +
 +
-+class Dory1_5Model(nn.Module):
++class Dory2Model(nn.Module):
 +    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
 +        super().__init__()
 +        config = vllm_config.model_config.hf_config
@@ -3791,17 +3793,17 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        )
 +        self.layers = nn.ModuleList(
 +            [
-+                Dory1_5DecoderLayer(config, vllm_config, f"{prefix}.layers.{i}", i)
++                Dory2DecoderLayer(config, vllm_config, f"{prefix}.layers.{i}", i)
 +                for i in range(config.num_hidden_layers)
 +            ]
 +        )
 +        self.norm_f = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-+        self.loop_conditioner = Dory1_5LoopConditioner(
++        self.loop_conditioner = Dory2LoopConditioner(
 +            config.loop_conditioning_hidden_size
 +        )
-+        self.loop_seam = Dory1_5LoopSeam(config)
-+        self.state_update = Dory1_5StateUpdate(config, f"{prefix}.state_update")
-+        self.stages = Dory1_5Stages(self, vllm_config, prefix)
++        self.loop_seam = Dory2LoopSeam(config)
++        self.state_update = Dory2StateUpdate(config, f"{prefix}.state_update")
++        self.stages = Dory2Stages(self, vllm_config, prefix)
 +        tokens = vllm_config.scheduler_config.max_num_batched_tokens
 +        self.register_buffer(
 +            "input_h",
@@ -3840,7 +3842,7 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return self.stages.output_block(state, loop_counts)
 +
 +
-+class Dory1_5ModelState(MambaHybridModelState):
++class Dory2ModelState(MambaHybridModelState):
 +    """Hybrid model state plus each request's loop count, delivered to the forward as
 +    a per-token `loop_counts` tensor (persistent, so CUDA graphs see each step's
 +    values)."""
@@ -3918,12 +3920,12 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        return inputs
 +
 +
-+class Dory1_5ForCausalLM(nn.Module, HasInnerState, IsHybrid):
++class Dory2ForCausalLM(nn.Module, HasInnerState, IsHybrid):
 +    packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 +
 +    @staticmethod
 +    def get_model_state_cls():
-+        return Dory1_5ModelState
++        return Dory2ModelState
 +
 +    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
 +        super().__init__()
@@ -3931,12 +3933,12 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        config.validate()
 +        if vllm_config.quant_config is not None:
 +            raise ValueError(
-+                "Dory1.5 quantization uses per_tensor_quantization; "
++                "Dory2.0 quantization uses per_tensor_quantization; "
 +                "do not pass --quantization"
 +            )
 +        if vllm_config.speculative_config is not None:
-+            raise ValueError("Dory1.5 currently supports plain decoding only")
-+        self.model = Dory1_5Model(
++            raise ValueError("Dory2.0 currently supports plain decoding only")
++        self.model = Dory2Model(
 +            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
 +        )
 +        self.lm_head = ParallelLMHead(
@@ -4036,38 +4038,38 @@ index 0000000000000000000000000000000000000000..05f599d6d578509fee7a48da47f86d0c
 +        self.model.build_loop_tables()
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index ac719189e1d046d263b5f707870ad9974741c9a7..330508d940b9962c2fd482fe9981a78f8e8bc894 100644
+index 8c925776e31113209b986c5f7075237a048db5bd..81c5c6a9dbe663562cf25340beab39db4b607f1b 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
 @@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
      "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
      "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
      "DoryForCausalLM": ("dory", "DoryForCausalLM"),
-+    "Dory1_5ForCausalLM": ("dory1_5", "Dory1_5ForCausalLM"),
++    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
      "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
      "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
      "ExaoneMoeForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index dfc66e28a60bfbffa41c58aeefe40fa1fb8a513e..2e6269e027c8659bc98d5d22c153b8a247cb7b25 100644
+index dfc66e28a60bfbffa41c58aeefe40fa1fb8a513e..2055a4b8f4c4e4dd3dae065082c4beff303d6788 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
 @@ -190,6 +190,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
      qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
      deepseek_vl_v2="DeepseekVLV2Config",
      dory="DoryConfig",
-+    dory1_5="Dory1_5Config",
++    dory2="Dory2Config",
      dots3_note="Dots3NoteConfig",
      k3_dspark="K3DSparkConfig",
      funaudiochat="FunAudioChatConfig",
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
-index 0127af9145c5c66383a34d0da3d9ba057c802093..a7f75f21ce4c39192971c7805bd6e5d5c4fcace8 100644
+index 0127af9145c5c66383a34d0da3d9ba057c802093..b077af98bb99ef300839866a1c29f01ab7e153e0 100644
 --- a/vllm/transformers_utils/configs/__init__.py
 +++ b/vllm/transformers_utils/configs/__init__.py
 @@ -28,6 +28,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
      "DeepseekVLV2Config": "vllm.transformers_utils.configs.deepseek_vl2",
      "DeepseekV41Config": "vllm.transformers_utils.configs.deepseek_v41",
      "DoryConfig": "vllm.transformers_utils.configs.dory",
-+    "Dory1_5Config": "vllm.transformers_utils.configs.dory1_5",
++    "Dory2Config": "vllm.transformers_utils.configs.dory2",
      "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
      "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
      "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
@@ -4075,20 +4077,20 @@ index 0127af9145c5c66383a34d0da3d9ba057c802093..a7f75f21ce4c39192971c7805bd6e5d5
      "DeepseekVLV2Config",
      "DeepseekV3Config",
      "DoryConfig",
-+    "Dory1_5Config",
++    "Dory2Config",
      "Dots3NoteConfig",
      "K3DSparkConfig",
      "DotsOCRConfig",
-diff --git a/vllm/transformers_utils/configs/dory1_5.py b/vllm/transformers_utils/configs/dory1_5.py
+diff --git a/vllm/transformers_utils/configs/dory2.py b/vllm/transformers_utils/configs/dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a181e1ce9
+index 0000000000000000000000000000000000000000..a130286c55fe6126ffbc4405aaef0bd89b2fabc3
 --- /dev/null
-+++ b/vllm/transformers_utils/configs/dory1_5.py
++++ b/vllm/transformers_utils/configs/dory2.py
 @@ -0,0 +1,142 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-+"""Configuration for the recurrent Dory1.5 hybrid architecture."""
++"""Configuration for the recurrent Dory2.0 hybrid architecture."""
 +
 +import json
 +from typing import Any
@@ -4100,8 +4102,8 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +
 +
 +@strict
-+class Dory1_5Config(PreTrainedConfig):
-+    model_type = "dory1_5"
++class Dory2Config(PreTrainedConfig):
++    model_type = "dory2"
 +
 +    vocab_size: int = 131072
 +    hidden_size: int = 3072
@@ -4147,7 +4149,7 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +            raise ValueError("layer_types must have num_hidden_layers entries")
 +        if set(self.layer_types) - {"linear_attention", "full_attention", "mlp"}:
 +            raise ValueError(
-+                "Dory1.5 layers must be linear_attention, full_attention, or mlp"
++                "Dory2.0 layers must be linear_attention, full_attention, or mlp"
 +            )
 +
 +    def validate_architecture(self):
@@ -4157,7 +4159,7 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +            self.n_output_layers,
 +        )
 +        if min(partitions) < 0 or sum(partitions) != self.num_hidden_layers:
-+            raise ValueError("Dory1.5 layer partitions must sum to num_hidden_layers")
++            raise ValueError("Dory2.0 layer partitions must sum to num_hidden_layers")
 +        if self.n_recurrent_layers < 1 or self.n_recurrent_loops < 1:
 +            raise ValueError(
 +                "n_recurrent_layers and n_recurrent_loops must be positive"
@@ -4179,7 +4181,7 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +            self.loop_conditioning_max_loops,
 +        )
 +        if min(dimensions) <= 0:
-+            raise ValueError("Dory1.5 dimensions must be positive")
++            raise ValueError("Dory2.0 dimensions must be positive")
 +        if self.num_attention_heads % self.num_key_value_heads:
 +            raise ValueError(
 +                "num_attention_heads must be divisible by num_key_value_heads"
@@ -4195,7 +4197,7 @@ index 0000000000000000000000000000000000000000..1fb617ac1d7b7b3aabdbd527f4b6a13a
 +                "Loop conditioning size must be even and adapter rank nonnegative"
 +            )
 +        if self.hidden_act != "relu2" or self.rms_norm_eps <= 0:
-+            raise ValueError("Dory1.5 requires relu2 and positive rms_norm_eps")
++            raise ValueError("Dory2.0 requires relu2 and positive rms_norm_eps")
 +
 +    def validate_per_tensor_quantization(self):
 +        marker = self.per_tensor_quantization
@@ -4252,13 +4254,13 @@ index 2c4cb51821b907e86ac9ef49dc9a9f5c478f6362..866a7ca0caf3ab5d5b83056c528c7476
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 01348c27ff5db08486baf87278254cfd8821dac3..4d2c46e5722e6d8d83a4e0094b51e6633f96fcd2 100644
+index 078eb119ce55680313523b3e9652b9c86d4b2c31..7f3b3d4a31e9bfe1ce6ae8e57a0b56a1923e34ba 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1326,6 +1326,17 @@ class EngineCore:
-                 warn_watermarking_override()
-             params.watermarking = True
+@@ -1334,6 +1334,17 @@ class EngineCore:
  
+         if self.vllm_config.aux_output_config.object_key_prefix is not None:
+             prepare_object_request(self.vllm_config, request)
 +        request_cache_salt = getattr(
 +            self.vllm_config.model_config.hf_config, "request_cache_salt", None
 +        )
@@ -4274,10 +4276,10 @@ index 01348c27ff5db08486baf87278254cfd8821dac3..4d2c46e5722e6d8d83a4e0094b51e663
          req = Request.from_engine_core_request(
              request, self.request_block_hasher, frontend_hashes
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index 78b418b515bb6c2b1621a4080de322edc29a8b26..361c0d9caee3bb1eb0cf0c56ff887dab3181842d 100644
+index 6304fd092f31bbfcc6bfd007053be47b43437235..6c264d18f78002aeba240d6a9993146046c5b294 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
-@@ -191,6 +191,12 @@ class InputProcessor:
+@@ -192,6 +192,12 @@ class InputProcessor:
                  )
  
              self.validate_logits_processors_params(params)
@@ -4291,7 +4293,7 @@ index 78b418b515bb6c2b1621a4080de322edc29a8b26..361c0d9caee3bb1eb0cf0c56ff887dab
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index d06651278d08a9b308f93a3f30e60c74e56ccfbe..1d095b206f124f75c5a7284e78252fd65d3af5cf 100644
+index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f73ac5bfad 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -652,11 +652,22 @@ class ModelCudaGraphManager(CudaGraphManager):
