@@ -342,6 +342,11 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-04
+
+Added a [Qwen4-35B-A3B NVFP4 recipe](recipes/qwen4-35b-nvfp4.yaml) for single DGX
+Spark. 
+
 ### 2026-11-06
 
 Regular source builds now use PyTorch 2.14.0 and torchvision 0.29.0, matching
@@ -2434,6 +2439,7 @@ The repository includes several pre-configured mods in the `mods/` directory:
 - **fix-qwen3.5-chat-template/** and **fix-qwen3.6-chat-template/**: Install fixed chat templates used by the Qwen3.5 and Qwen3.6 recipes.
 - **fix-qwen3.5-autoround/** and **fix-qwen35-tp4-marlin/**: Model-specific Qwen AutoRound and Marlin compatibility fixes. The Intel Qwen3-Coder-Next AutoRound recipe uses vLLM's built-in INC router support.
 - **fix-qwen3-coder-next/**: Qwen3-Coder-Next runtime and performance fixes.
+- **[qwen4/](mods/qwen4/README.md)**: Adds Qwen4 checkpoint registration, native chat rendering, reasoning, and tool calling.
 - **radixark-dspark/**: Routes Qwen DSpark checkpoints such as `RadixArk/Qwen3.8-27B-DSpark` to vLLM's Qwen3 DSpark loader instead of the DeepSeek-V4 loader.
 - **dspark-instanttensor/**: Filters embedded `mtp.*` DSpark draft weights before InstantTensor or safetensors I/O, preventing a second full-checkpoint load.
 - **gpu-mem-util-gb/**: Adds experimental `--gpu-memory-utilization-gb` support.
