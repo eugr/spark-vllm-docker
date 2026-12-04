@@ -2,6 +2,7 @@ Subject: [PATCH] [PR #66906] [Perf][MLA][DCP] Gather prefill queries before late
 Upstream-PR: https://github.com/vllm-project/vllm/pull/66906
 Upstream-Commit: 517ec5a29259ba06ec7986dc933ef0182667e8ec
 Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
+Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
 
 diff --git a/.buildkite/test_areas/distributed.yaml b/.buildkite/test_areas/distributed.yaml
 index fa320108c849d33b184360f44846932b82d5814c..caaccc3e75938b575f308b7d502a4b5c07edbeaf 100644
@@ -16,12 +17,12 @@ index fa320108c849d33b184360f44846932b82d5814c..caaccc3e75938b575f308b7d502a4b5c
      - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
      - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
-index 9bcf787cf791aeb3a647aff4caea922a985a767b..a84cd83bc2fb3917207d94efba9d001e0ef81481 100644
+index 8b611f9de958690eb83e5623cdf15c20c0899bae..9c13f9d50f52c084519d8a3f893b2bf38d53b4c1 100644
 --- a/docs/serving/context_parallel_deployment.md
 +++ b/docs/serving/context_parallel_deployment.md
-@@ -69,6 +69,38 @@ In short, for decode context parallel, try to increase `-tp` size until you get
- 
- Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
+@@ -74,6 +74,38 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
+ `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
+ constraints described above.
  
 +### Gather MLA queries before latent expansion
 +

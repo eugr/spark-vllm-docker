@@ -37,17 +37,13 @@ The vLLM order is:
 12. `17-flash-next-b12x-loader.patch`: opt-in `--load-format b12x` for Flash
     Next and its embedded MTP draft on Spark, using FlashInfer's checkpoint
     reader and the weight-transfer helpers supplied by patch 16.
-13. [#65182](https://github.com/vllm-project/vllm/pull/65182): reuse MRV2's
-    persistent Mamba2 aligned state indices and accepted-token buffers as CUDA
-    graph inputs, avoiding redundant metadata copies. Frozen at
-    `ba6de8e9da23fd9b317efc3ccbe549dcfb6b7989`, with upstream aliasing tests.
-14. Gather MLA prefill queries before latent expansion under decode context
+13. Gather MLA prefill queries before latent expansion under decode context
     parallelism. Set `mla_dcp_query_gather_min_tokens` to a positive threshold
     to enable it. The default is zero. [vLLM #66906](https://github.com/vllm-project/vllm/pull/66906)
-15. Enable decode context parallelism in the FlashInfer sparse MLA backend on
+14. Enable decode context parallelism in the FlashInfer sparse MLA backend on
     SM120 and SM121 with BF16 queries and a packed FP8 KV cache.
     [vLLM #66909](https://github.com/vllm-project/vllm/pull/66909)
-16. Support NVIDIA Nemotron Labs Dory-1.5 models, including gated delta
+15. Support NVIDIA Nemotron Labs Dory-1.5 models, including gated delta
     product layers, per-request recurrent loop counts, and prefix caching
     by loop count. [vLLM #69214](https://github.com/vllm-project/vllm/pull/69214)
 
@@ -79,6 +75,19 @@ Canonical NVFP4 W4A4 MoE from
 upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
+
+The December 2 regular stack was checked on vLLM
+`44693d5111dff8a720b76311e4d81f28cb56be1d` and FlashInfer
+`7d7a8146674b7f3cd507b3d8cf0f3a8bdd3d25b5`. Patch 05 tracks #54912 at
+`83eb5568c0d8048ac33ff97ace373fdcecaeac65`. The upstream QSA planner
+aligns the shared attention block to a multiple of the power-of-two raw ring
+size. The backport then chooses the smallest bounded whole-group ring that
+divides the planned block.
+
+The November 30 regular target `18936e9e24c777ca476bc1612e297f337688f503`
+includes [#65182](https://github.com/vllm-project/vllm/pull/65182) at
+`1687c2e0aa82f1aa384c2ca47212918486380906`. The full patch, including
+its aliasing tests, passes a reverse application check on this target.
 
 On November 26 the regular series was validated on vLLM
 `e4ac319d203f3dad675d71b0b36e35e293ec291f` and FlashInfer

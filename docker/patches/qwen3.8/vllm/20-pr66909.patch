@@ -2,15 +2,16 @@ Subject: [PATCH] [PR #66909] [Bugfix][MLA][SM120] Enable sparse DCP through the 
 Upstream-PR: https://github.com/vllm-project/vllm/pull/66909
 Upstream-Commit: 5a535857240aec09c08ab52dbed18db834eb3857
 Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
+Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
 
 diff --git a/.buildkite/test_areas/attention.yaml b/.buildkite/test_areas/attention.yaml
-index 92f0098c9f26b1bda9fedfb6d6c0e1d6872a1af7..83ba73ebf1eea3156caed103150fc5359e00dda3 100644
+index a312b7e5db519cc9a4e276db9b8ec50d24269b23..be95357126d2a594428e46136d7188e133c96de0 100644
 --- a/.buildkite/test_areas/attention.yaml
 +++ b/.buildkite/test_areas/attention.yaml
-@@ -131,3 +131,23 @@ steps:
-   - tests/v1/attention/test_attention_backends.py
+@@ -141,3 +141,23 @@ steps:
+   working_dir: "/vllm-workspace/"
    commands:
-   - pytest -v -s v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
 +
 +- label: ":nvidia: (DGX Spark) [Nightly] SM120 Sparse MLA"
 +  key: flashinfer-sparse-mla-dgx-spark
@@ -32,10 +33,10 @@ index 92f0098c9f26b1bda9fedfb6d6c0e1d6872a1af7..83ba73ebf1eea3156caed103150fc535
 +  commands:
 +  - pytest -v -s v1/attention/test_flashinfer_sparse_mla_sm120_api.py
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
-index a84cd83bc2fb3917207d94efba9d001e0ef81481..800d4d565c8aad14951ca6c9d0c64a2cf3e5e6f6 100644
+index 9c13f9d50f52c084519d8a3f893b2bf38d53b4c1..aea80c4c1e2f46bbe19909c289b32db93d30ff37 100644
 --- a/docs/serving/context_parallel_deployment.md
 +++ b/docs/serving/context_parallel_deployment.md
-@@ -101,6 +101,22 @@ weights are already replicated. The local weights are retained for smaller
+@@ -106,6 +106,22 @@ weights are already replicated. The local weights are retained for smaller
  batches. This trades memory and projection work for less communication; benchmark
  the threshold on the intended hardware and workload.
  
@@ -59,12 +60,12 @@ index a84cd83bc2fb3917207d94efba9d001e0ef81481..800d4d565c8aad14951ca6c9d0c64a2c
  
  The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
 diff --git a/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py b/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
-index 4a34f1e7c5aa6196cff451a9a5b41f44537410e5..b5eda8657260b551c9b4702cd67e92bcd727f1d8 100644
+index 3e5848d996ba989bd46982fecb7bdacb5a697c21..71e0f6097f1a1dceea77029c75d6305f60b84969 100644
 --- a/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
 +++ b/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
-@@ -4,12 +4,14 @@
- 
+@@ -5,12 +5,14 @@
  from types import SimpleNamespace
+ from typing import TYPE_CHECKING, cast
  
 +import pytest
  import torch
@@ -77,7 +78,7 @@ index 4a34f1e7c5aa6196cff451a9a5b41f44537410e5..b5eda8657260b551c9b4702cd67e92bc
  from vllm.platforms.interface import DeviceCapability
  from vllm.utils import flashinfer as fi_utils
  from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
-@@ -92,3 +94,386 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
+@@ -133,3 +135,386 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
  
      assert required_sm120_sparse_topk(causal, 128) == 128
      assert required_sm120_sparse_topk(dspark, 128) == 192
@@ -465,7 +466,7 @@ index 4a34f1e7c5aa6196cff451a9a5b41f44537410e5..b5eda8657260b551c9b4702cd67e92bc
 +                rtol=0,
 +            )
 diff --git a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
-index 187a05c483f64f913ceec733f3d3b524f0b7432a..efc7f6c7f99d78886f577fe3813c84d36ad5eeb3 100644
+index 7d74a3adc369d7d04849fc1f23b18df58a068887..01e4a28bf48e5b4c24734084401d3dcd6357d421 100644
 --- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
 +++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
 @@ -13,6 +13,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -476,10 +477,10 @@ index 187a05c483f64f913ceec733f3d3b524f0b7432a..efc7f6c7f99d78886f577fe3813c84d3
      _get_workspace_buffer,
  )
  from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
-@@ -36,6 +37,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
+@@ -35,6 +36,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
+     """SM120 FlashInfer sparse-MLA implementation."""
  
      is_sparse = True
-     supports_dense_mha_prefill = False
 +    can_return_lse_for_decode = True
 +    supports_dcp = True
 +    # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
