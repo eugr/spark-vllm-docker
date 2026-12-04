@@ -6,7 +6,8 @@
 #
 # KV cache: the PR's NVFP4 QSA KV cache is rejected on SM12x, so this uses FP8 K/V and an FP8 indexer.
 # KV is cheap: 10/40 layers are full attention, 2 KV heads x 256.
-# Native context is 1,048,576; this starts at 262,144 to leave room on shared nodes.
+# Serves the full native context, 1,048,576 tokens (no YaRN needed). On two Sparks at util 0.4 the KV pool
+# is ~2.24M tokens, 2.14x concurrency at full length.
 
 recipe_version: "1"
 name: Qwen4-35B-A3B-NVFP4 (Cluster)
@@ -29,7 +30,7 @@ defaults:
   host: 0.0.0.0
   tensor_parallel: 2
   gpu_memory_utilization: 0.4
-  max_model_len: 262144
+  max_model_len: 1048576
   max_num_seqs: 4
   max_num_batched_tokens: 8192
   num_speculative_tokens: 3
