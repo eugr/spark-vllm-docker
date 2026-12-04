@@ -63,7 +63,7 @@ index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a
        tests/models/test_alice_ai_config.py
        tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index e8b34fa5714785f89c58ee8680ca33f3055418da..0626a178d6c42596e64fd3542d624b9a87925e6d 100644
+index c37077abe26a86cd4d7a8678b866913e178d6be5..b9a457dfbcfa42dd7c43d498faf08b1bf114e587 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
 @@ -402,6 +402,7 @@ th {
@@ -72,8 +72,8 @@ index e8b34fa5714785f89c58ee8680ca33f3055418da..0626a178d6c42596e64fd3542d624b9a
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 +| `Dory2ForCausalLM` | Dory2.0 | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` | | |
  | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
+ | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16` | | |
  | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
- | `ExaoneMoeForCausalLM` | K-EXAONE, K-EXAONE-2 | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`, etc. | | |
 diff --git a/tests/kernels/mamba/test_gated_delta_product.py b/tests/kernels/mamba/test_gated_delta_product.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd8027924d050f0
@@ -406,7 +406,7 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index 1853370736149dfb243ac7e3d8463b15da10f9f0..6002f441d7ebfdcc637acfa965eb7c24fc933aef 100644
+index 8699b0465d557f0c1fb86c93526d8106c8e74015..4f181d0beed34168ce3c69716ff997f192ec0593 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
 @@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
@@ -426,9 +426,9 @@ index 1853370736149dfb243ac7e3d8463b15da10f9f0..6002f441d7ebfdcc637acfa965eb7c24
 +            "layer_types": ["linear_attention", "full_attention", "mlp"] * 3,
 +        },
 +    ),
-     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
-     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
-     "ExaoneForCausalLM": _HfExamplesInfo(
+     "ErgoForCausalLM": _HfExamplesInfo(
+         "Amazon-FMR/Ergo",
+         use_original_num_layers=True,
 diff --git a/tests/models/test_dory2.py b/tests/models/test_dory2.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a43b45210
@@ -4038,7 +4038,7 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +        self.model.build_loop_tables()
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index 8c925776e31113209b986c5f7075237a048db5bd..81c5c6a9dbe663562cf25340beab39db4b607f1b 100644
+index 6b8a6739221f4d6c67ff417f770986877b0ac5ce..634b087c87fcb8fca6528aab5bfceaeb6cbad6b1 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
 @@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
@@ -4046,21 +4046,21 @@ index 8c925776e31113209b986c5f7075237a048db5bd..81c5c6a9dbe663562cf25340beab39db
      "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
      "DoryForCausalLM": ("dory", "DoryForCausalLM"),
 +    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
+     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
      "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
      "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
-     "ExaoneMoeForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index dfc66e28a60bfbffa41c58aeefe40fa1fb8a513e..2055a4b8f4c4e4dd3dae065082c4beff303d6788 100644
+index 407c8aa4de7441be9be4eb8b7e9cd2f9fcb29094..230c4934689895e6053ebfe22aca431ccd331fcc 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
-@@ -190,6 +190,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+@@ -191,6 +191,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
      qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
      deepseek_vl_v2="DeepseekVLV2Config",
      dory="DoryConfig",
 +    dory2="Dory2Config",
      dots3_note="Dots3NoteConfig",
+     ergo="ErgoConfig",
      k3_dspark="K3DSparkConfig",
-     funaudiochat="FunAudioChatConfig",
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
 index 0127af9145c5c66383a34d0da3d9ba057c802093..b077af98bb99ef300839866a1c29f01ab7e153e0 100644
 --- a/vllm/transformers_utils/configs/__init__.py

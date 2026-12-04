@@ -1773,18 +1773,18 @@ index b95983824232..9fb40107a312 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/model_executor/models/qwen3_5_mtp.py b/vllm/model_executor/models/qwen3_5_mtp.py
-index c8f0301badfc..8cdc5705e72f 100644
+index 86a9366..26872b5 100644
 --- a/vllm/model_executor/models/qwen3_5_mtp.py
 +++ b/vllm/model_executor/models/qwen3_5_mtp.py
-@@ -12,6 +12,7 @@ from vllm.compilation.decorators import support_torch_compile
+@@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
+ from vllm.compilation.decorators import support_torch_compile
  from vllm.config import VllmConfig
  from vllm.distributed import tensor_model_parallel_all_gather
- from vllm.logger import init_logger
 +from vllm.model_executor.layers.draft_vocab import DraftVocab
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
  from vllm.model_executor.layers.vocab_parallel_embedding import (
-@@ -224,6 +225,12 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -221,6 +222,12 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
              self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -1797,7 +1797,7 @@ index c8f0301badfc..8cdc5705e72f 100644
  
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
-@@ -279,7 +286,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -276,7 +283,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          hidden_states: torch.Tensor,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | None:
@@ -1806,7 +1806,7 @@ index c8f0301badfc..8cdc5705e72f 100644
  
      def get_top_tokens(
          self,
-@@ -306,7 +313,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -303,7 +310,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                  yield name, weight
  
          loader = AutoWeightsLoader(self)
@@ -1852,13 +1852,13 @@ index ac6e386f28fb..54d9a4cdd36c 100644
      def precompute_and_store_context_kv(
          self,
 diff --git a/vllm/model_executor/models/qwen3_dspark.py b/vllm/model_executor/models/qwen3_dspark.py
-index f4266ecb9cdd..9ab1d284ca08 100644
+index 8ce33f7..a5e8860 100644
 --- a/vllm/model_executor/models/qwen3_dspark.py
 +++ b/vllm/model_executor/models/qwen3_dspark.py
-@@ -22,6 +22,7 @@ import torch.nn as nn
+@@ -21,6 +21,7 @@ import torch
+ import torch.nn as nn
  
  from vllm.config import VllmConfig
- from vllm.logger import init_logger
 +from vllm.model_executor.layers.draft_vocab import draft_ids_to_target
  from vllm.model_executor.layers.linear import ReplicatedLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor

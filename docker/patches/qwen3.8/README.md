@@ -43,7 +43,7 @@ The vLLM order is:
 14. Enable decode context parallelism in the FlashInfer sparse MLA backend on
     SM120 and SM121 with BF16 queries and a packed FP8 KV cache.
     [vLLM #66909](https://github.com/vllm-project/vllm/pull/66909)
-15. Support NVIDIA Nemotron Labs Dory-1.5 models, including gated delta
+15. Support NVIDIA Nemotron Labs Dory2.0 models, including gated delta
     product layers, per-request recurrent loop counts, and prefix caching
     by loop count. [vLLM #69214](https://github.com/vllm-project/vllm/pull/69214)
 
@@ -75,6 +75,14 @@ Canonical NVFP4 W4A4 MoE from
 upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
+
+The December 4 regular series applied to vLLM
+`2dab11399a5f302f93101fc696284640974564d0` and FlashInfer
+`66180d5d4d9ecd6dce29584f90f1272eeb52dbe6`. The vendored PR heads are
+unchanged. vLLM patches 03 and 21 follow upstream's removal of unused logger
+imports. Patch 22 registers Dory2 alongside the new Ergo entries. FlashInfer
+patch 03 compares rank-normalized tactic keys while retaining upstream's
+cache invalidation on group rejection and cleanup after successful selection.
 
 The December 2 regular stack was checked on vLLM
 `44693d5111dff8a720b76311e4d81f28cb56be1d` and FlashInfer
