@@ -1,0 +1,61 @@
+# Recipe: Qwen4-35B-A3B-NVFP4 (RadixArk ModelOpt quant, dual-node cluster)
+# Experts-only NVFP4 W4A4 + FP8 PLE n-gram embedding; attention, MTP and vision stay BF16.
+# Qwen4 MoE support is not in vLLM main yet: the image is built with vLLM PR #71659
+# ("[Model] Add Qwen4 MoE") applied, under its own tag so the regular vllm-node image is untouched.
+# Remove the build_args (and switch container back to vllm-node) once #71659 is merged.
+#
+# KV cache: the PR's NVFP4 QSA KV cache is rejected on SM12x, so this uses FP8 K/V and an FP8 indexer.
+# KV is cheap: 10/40 layers are full attention, 2 KV heads x 256.
+# Native context is 1,048,576; this starts at 262,144 to leave room on shared nodes.
+
+recipe_version: "1"
+name: Qwen4-35B-A3B-NVFP4 (Cluster)
+description: vLLM serving RadixArk/Qwen4-35B-A3B-NVFP4 on a dual DGX Spark cluster (vLLM PR 71659)
+
+model: RadixArk/Qwen4-35B-A3B-NVFP4
+
+container: vllm-node-qwen4
+
+build_args:
+  - --apply-vllm-pr
+  - "71659"
+
+cluster_only: true
+
+mods: []
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  gpu_memory_utilization: 0.4
+  max_model_len: 262144
+  max_num_seqs: 4
+  max_num_batched_tokens: 8192
+  num_speculative_tokens: 3
+
+env:
+  SAFETENSORS_FAST_GPU: "1"
+  VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+
+command: |
+  vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
+    --host {host} \
+    --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --trust-remote-code \
+    --quantization modelopt_mixed \
+    --kv-cache-dtype fp8 \
+    --attention-config.indexer_kv_dtype fp8 \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --enable-chunked-prefill \
+    --enable-prefix-caching \
+    --mamba-cache-mode align \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":{num_speculative_tokens}}}' \
+    --mm-encoder-tp-mode data \
+    --reasoning-parser qwen4 \
+    --tool-call-parser qwen4 \
+    --enable-auto-tool-choice
