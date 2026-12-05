@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Excerpts from upstream b409a4f0d787fdddb75ec2e8ddb6dfcfd36235b7 (with preceding series entries).
+# Excerpts from upstream 2dab11399a5f302f93101fc696284640974564d0 (with preceding series entries).
 # vllm/model_executor/models/qwen3_5_mtp.py
 
 # SPDX-License-Identifier: Apache-2.0
@@ -16,7 +16,6 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -53,5 +52,3 @@ from .utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)

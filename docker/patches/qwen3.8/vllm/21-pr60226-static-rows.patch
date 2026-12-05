@@ -868,18 +868,18 @@ index 8cdc5705e72fdb7fe1bd9a17793e6dba4ace5345..0a532d9391b0ff1abfa7c4f33555d019
  
          self.make_empty_intermediate_tensors = (
 diff --git a/vllm/models/qwen3_5/nvidia/mtp.py b/vllm/models/qwen3_5/nvidia/mtp.py
-index 09419335e276064c60f37ec8ce7d3cabdb57e7a7..c5000350578f5a0094de7dcf3c28227b0a1c7b2e 100644
+index 9a9618ff2c20c04d8690d5853e5460654025afd3..1eeb910df014734598d57b10091623b89c587bd5 100644
 --- a/vllm/models/qwen3_5/nvidia/mtp.py
 +++ b/vllm/models/qwen3_5/nvidia/mtp.py
-@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
+@@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
+ from vllm.config import VllmConfig
  from vllm.distributed import tensor_model_parallel_all_gather
  from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
- from vllm.logger import init_logger
 +from vllm.model_executor.layers.draft_vocab import DraftVocab
  from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
      fused_allreduce_gemma_rms_norm,
  )
-@@ -190,6 +191,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -187,6 +188,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
              self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -893,7 +893,7 @@ index 09419335e276064c60f37ec8ce7d3cabdb57e7a7..c5000350578f5a0094de7dcf3c28227b
  
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
-@@ -245,7 +253,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -242,7 +250,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          hidden_states: torch.Tensor,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | None:
@@ -902,7 +902,7 @@ index 09419335e276064c60f37ec8ce7d3cabdb57e7a7..c5000350578f5a0094de7dcf3c28227b
  
      def get_top_tokens(
          self,
-@@ -272,7 +280,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -269,7 +277,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                  yield name, weight
  
          loader = AutoWeightsLoader(self)

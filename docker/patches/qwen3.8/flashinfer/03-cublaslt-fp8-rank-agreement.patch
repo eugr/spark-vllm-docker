@@ -70,10 +70,10 @@ index 673af309a1f9..3e466f8bc992 100644
  TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8, bmm_fp8);
  TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8_get_algos, bmm_fp8_get_algos);
 diff --git a/flashinfer/autotuner/autotuner.py b/flashinfer/autotuner/autotuner.py
-index d0528c6cd558..e3d19274f8fc 100644
+index bf69136980bb014d12252d2b3ab5f537e5f8e946..62bfd07f8341ac3faffd85747937c600fa312741 100644
 --- a/flashinfer/autotuner/autotuner.py
 +++ b/flashinfer/autotuner/autotuner.py
-@@ -884,6 +884,10 @@ class TunableRunner(ABC):
+@@ -885,6 +885,10 @@ class TunableRunner(ABC):
      # Some runners signal retryable discovery failures with an empty list.
      _retry_empty_tactics = False
  
@@ -84,7 +84,7 @@ index d0528c6cd558..e3d19274f8fc 100644
      @abstractmethod
      def get_valid_tactics(
          self, inputs: list[torch.Tensor], profile: OptimizationProfile
-@@ -1532,6 +1536,9 @@ def _all_ranks_hit_cache(
+@@ -1551,6 +1555,9 @@ def _all_ranks_hit_cache(
          return local_hit
      if local_hit:
          try:
@@ -94,7 +94,7 @@ index d0528c6cd558..e3d19274f8fc 100644
              # Invalid persisted selections remain cache misses, not fatal plans.
              json.dumps(_tactic_to_json(selection), allow_nan=False)
          except Exception:
-@@ -3516,12 +3523,14 @@ class AutoTuner:
+@@ -3593,12 +3600,14 @@ class AutoTuner:
                          profiling_candidates=profiling_candidates,
                          validation_profile=p,
                      )
@@ -115,7 +115,7 @@ index d0528c6cd558..e3d19274f8fc 100644
                          if _tune_process_group is not None:
                              self._discard_profile_cache(
                                  custom_op,
-@@ -3608,6 +3617,7 @@ class AutoTuner:
+@@ -3706,6 +3715,7 @@ class AutoTuner:
                              runner_preparation_oom = False
                              runner_error = None
                              valid_tactics = []
@@ -123,7 +123,7 @@ index d0528c6cd558..e3d19274f8fc 100644
                              retry_tactics = False
                              try:
                                  valid_tactics = r.get_valid_tactics(tensors, p)
-@@ -3625,6 +3635,11 @@ class AutoTuner:
+@@ -3723,6 +3733,11 @@ class AutoTuner:
                                      and -1 not in valid_tactics
                                  ):
                                      valid_tactics = [-1, *valid_tactics]
@@ -135,7 +135,7 @@ index d0528c6cd558..e3d19274f8fc 100644
                              except (torch.cuda.OutOfMemoryError, MemoryError):
                                  runner_preparation_oom = True
                                  tensors = None
-@@ -3641,7 +3656,7 @@ class AutoTuner:
+@@ -3739,7 +3754,7 @@ class AutoTuner:
                              if _sync_oom_across_tune_group(
                                  runner_preparation_oom,
                                  phase=("candidates", custom_op, _step, r_id),
@@ -144,7 +144,7 @@ index d0528c6cd558..e3d19274f8fc 100644
                                  error=runner_error,
                              ):
                                  tensors = None
-@@ -3899,9 +3914,14 @@ class AutoTuner:
+@@ -4005,9 +4020,14 @@ class AutoTuner:
                      runner_id, tactic = incomplete_winner
              if _tune_process_group is not None:
                  # Rank-local inputs can reject a winner after profile agreement.
@@ -159,9 +159,9 @@ index d0528c6cd558..e3d19274f8fc 100644
 +                    ),
 +                    phase=("final_selection", custom_op),
                  ):
-                     return runners[0], -1
-             return runners[runner_id], tactic
-@@ -4223,7 +4243,11 @@ class AutoTuner:
+                     # Serving does not consult the tuning group.
+                     self._discard_profile_cache(
+@@ -4381,7 +4401,11 @@ class AutoTuner:
              cached = ranked_cache.get(cache_key)
              if _all_ranks_hit_cache(
                  cached is not None and cached[0] == shortlist_identity,
@@ -174,7 +174,7 @@ index d0528c6cd558..e3d19274f8fc 100644
              ):
                  assert cached is not None
                  return list(cached[1][:k])
-@@ -4283,9 +4307,14 @@ class AutoTuner:
+@@ -4443,9 +4467,14 @@ class AutoTuner:
              runner_preparation_oom = False
              runner_error = None
              valid_tactics = []
@@ -189,7 +189,7 @@ index d0528c6cd558..e3d19274f8fc 100644
              except (torch.cuda.OutOfMemoryError, MemoryError):
                  if _tune_process_group is None:
                      raise
-@@ -4302,7 +4331,7 @@ class AutoTuner:
+@@ -4462,7 +4491,7 @@ class AutoTuner:
              if _sync_oom_across_tune_group(
                  runner_preparation_oom,
                  phase=("ranking_candidates", custom_op),
