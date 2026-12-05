@@ -2,6 +2,9 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: b5d69c85348dc273579da3d71302077375315d24
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
+Refresh-Base: f5a4f7dd22f8dffb19d42c4c47365b21b886e2b0
+
+Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
 index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a87630212 100644
@@ -4293,10 +4296,10 @@ index 6304fd092f31bbfcc6bfd007053be47b43437235..6c264d18f78002aeba240d6a99931460
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f73ac5bfad 100644
+index f66b92cfd33f033ded27a6025191205b2cdf94c0..a0a83a5134dc6cbab3faef175f57cd9a09e5e912 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
-@@ -652,11 +652,22 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -652,6 +652,10 @@ class ModelCudaGraphManager(CudaGraphManager):
              varlen_decode=varlen_decode,
              ubatch_runner=ubatch_runner,
          )
@@ -4307,7 +4310,9 @@ index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f7
          self.hidden_states: torch.Tensor | None = None
          self.aux_hidden_states: list[torch.Tensor] = []
          self.use_aux_hidden_state_outputs = False
-         self.intermediate_tensors: IntermediateTensors | None = None
+@@ -662,6 +666,13 @@ class ModelCudaGraphManager(CudaGraphManager):
+             BatchExecutionDescriptor, dict[str, int]
+         ] = {}
  
 +    def init_breakable_cg_runner(
 +        self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
@@ -4319,7 +4324,7 @@ index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f7
      def capture(
          self,
          model: nn.Module,
-@@ -672,6 +683,7 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -677,6 +688,7 @@ class ModelCudaGraphManager(CudaGraphManager):
          progress_bar_desc: str = "Capturing CUDA graphs",
      ) -> None:
          """Capture CUDA graphs for model forward pass."""
@@ -4327,7 +4332,7 @@ index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f7
          self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
          if self.use_breakable_cg:
              self.init_breakable_cg_runner(model)
-@@ -860,12 +872,22 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -870,12 +882,22 @@ class ModelCudaGraphManager(CudaGraphManager):
  
              return forward_fn
  
@@ -4351,7 +4356,7 @@ index dfbb2eddfe6676715322ca1b4751cfebdc09900a..2223b6cc474529b1e7475b9a458323f7
          super().run_fullgraph(desc)
          if not self.is_last_pp_rank:
              assert self.intermediate_tensors is not None
-@@ -1088,6 +1110,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
+@@ -1101,6 +1123,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
              # they share the global pool at runtime, so the overlap is not
              # double-counted.
              num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
