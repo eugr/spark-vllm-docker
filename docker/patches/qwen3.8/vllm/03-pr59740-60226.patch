@@ -1521,6 +1521,7 @@ index 000000000000..6c6825a0f5ac
 +        # the target lm_head after weight updates.
 +        model.draft_token_map_head = draft_vocab.rows
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
+index 57bb87301e42d6208f3f1bd937462eaf3700b7a9..35a3d6197eef38dd3f70d8ed72e1584bcd45744d 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
 @@ -32,5 +32,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -1529,7 +1530,7 @@ diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/mo
 +    VocabParallelEmbedding,
  )
  from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
- from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+ from vllm.model_executor.parameter import (
 @@ -218,6 +219,10 @@
  
  
@@ -1932,13 +1933,13 @@ index c7877bc966f7..a1037f3cb3e7 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/models/qwen4_exp/amd/mtp.py b/vllm/models/qwen4_exp/amd/mtp.py
-index 41e6bc82dd15..c4de4c8b9ab5 100644
+index 8d530932c1e2e5620b642d9dd86d03315c077171..b865243c7146f482ebd082c7369a8e95846933b3 100644
 --- a/vllm/models/qwen4_exp/amd/mtp.py
 +++ b/vllm/models/qwen4_exp/amd/mtp.py
-@@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
- 
+@@ -23,6 +23,7 @@ from transformers import Qwen4ExpTextConfig
  from vllm.compilation.decorators import support_torch_compile
  from vllm.config import VllmConfig, replace, set_current_vllm_config
+ from vllm.logger import init_logger
 +from vllm.model_executor.layers.draft_vocab import DraftVocab
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear

@@ -466,7 +466,7 @@ index 3e5848d996ba989bd46982fecb7bdacb5a697c21..71e0f6097f1a1dceea77029c75d6305f
 +                rtol=0,
 +            )
 diff --git a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
-index 7d74a3adc369d7d04849fc1f23b18df58a068887..01e4a28bf48e5b4c24734084401d3dcd6357d421 100644
+index 5a0498955369c3e39ddae87603f6c1a958088b26..8bdca2c67b0f6d1e6db68ffcef892a71534f251f 100644
 --- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
 +++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
 @@ -13,6 +13,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -485,9 +485,9 @@ index 7d74a3adc369d7d04849fc1f23b18df58a068887..01e4a28bf48e5b4c24734084401d3dcd
 +    supports_dcp = True
 +    # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
 +    lse_base_on_e = False
+     # Opt in only when the model's sparse indices enforce the window.
+     supports_indexed_sliding_window = False
  
-     def get_fp8_ds_mla_row_bytes(self) -> int:
-         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
 @@ -107,7 +112,6 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
          assert self.topk_indices_buffer is not None
  

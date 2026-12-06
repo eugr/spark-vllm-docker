@@ -4296,7 +4296,7 @@ index 6304fd092f31bbfcc6bfd007053be47b43437235..6c264d18f78002aeba240d6a99931460
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index f66b92cfd33f033ded27a6025191205b2cdf94c0..a0a83a5134dc6cbab3faef175f57cd9a09e5e912 100644
+index d66f864e2a617c31ed25453580a1e4dbe22fcac6..0909bf887fefe1d3c38aadd5d7d18f9964847fcd 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -652,6 +652,10 @@ class ModelCudaGraphManager(CudaGraphManager):
@@ -4325,7 +4325,7 @@ index f66b92cfd33f033ded27a6025191205b2cdf94c0..a0a83a5134dc6cbab3faef175f57cd9a
          self,
          model: nn.Module,
 @@ -677,6 +688,7 @@ class ModelCudaGraphManager(CudaGraphManager):
-         progress_bar_desc: str = "Capturing CUDA graphs",
+         pp_handler: "PPHandler | None" = None,
      ) -> None:
          """Capture CUDA graphs for model forward pass."""
 +        self.model_state = model_state
