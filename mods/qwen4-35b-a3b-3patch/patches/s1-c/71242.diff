@@ -1,0 +1,177 @@
+diff --git a/tests/models/qwen4_exp/test_qsa_reference.py b/tests/models/qwen4_exp/test_qsa_reference.py
+index 4a069f05e8b1..e00ed705f413 100644
+--- a/tests/models/qwen4_exp/test_qsa_reference.py
++++ b/tests/models/qwen4_exp/test_qsa_reference.py
+@@ -9,6 +9,7 @@
+ import pytest
+ import torch
+ 
++from vllm.config import SpeculativeConfig, VllmConfig
+ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+ from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
+ from vllm.models.qwen4_exp.common.qsa_indexer import (
+@@ -115,6 +116,41 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
+         assert len(result.outputs[0].token_ids) == 2
+ 
+ 
++@requires_qsa_kernels
++def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
++    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
++    from transformers import Qwen4ExpTextConfig
++
++    Qwen4ExpTextConfig(
++        **_TINY_QSA_TEXT_CONFIG,
++        architectures=["Qwen4ExpForCausalLM"],
++        vocab_size=128,
++        num_hidden_layers=2,
++        full_attention_interval=2,
++        moe_intermediate_size=64,
++        linear_num_key_heads=2,
++        linear_num_value_heads=4,
++        output_gate_type="sigmoid",
++        hc_lowrank=28,
++    ).save_pretrained(tmp_path)
++    with vllm_runner(
++        str(tmp_path),
++        skip_tokenizer_init=True,
++        load_format="dummy",
++        block_size=48,
++        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
++        enable_prefix_caching=False,
++        additional_config={"gdn_prefill_backend": "triton"},
++        enforce_eager=True,
++        max_model_len=128,
++        max_num_seqs=2,
++        kv_cache_memory_bytes=128 * 1024**2,
++    ) as runner:
++        cache_config = runner.llm.llm_engine.vllm_config.cache_config
++        effective_size = cache_config.effective_attention_block_size
++        assert effective_size is not None and effective_size % 32 == 0
++
++
+ @requires_qsa_kernels
+ def test_qsa_kv_cache_spec_ignores_language_model_only(
+     tmp_path, vllm_runner, enable_pickle
+@@ -590,16 +626,18 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
+ 
+ @pytest.mark.parametrize(
+     ("compress_ratio", "num_spec", "expected"),
+-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
++    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
+ )
+ def test_qsa_ring_capacity_covers_one_speculative_step(
+-    compress_ratio: int, num_spec: int, expected: int
++    compress_ratio: int, num_spec: int, expected: int, default_vllm_config: VllmConfig
+ ) -> None:
+-    """Capacity spans the open group plus one speculative step, in whole groups."""
+-    layer_config = _qsa_key_cache(
+-        block_size=48, compress_ratio=compress_ratio
+-    ).get_kv_cache_config(SimpleNamespace(num_speculative_tokens=num_spec))
+-    assert layer_config.spec.block_size == expected
++    """The power-of-two ring covers the open group and every speculative row."""
++    if num_spec:
++        default_vllm_config.speculative_config = SpeculativeConfig(
++            method="ngram", num_speculative_tokens=num_spec
++        )
++    raw = _qsa_key_cache(block_size=48, compress_ratio=compress_ratio)
++    assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
+ 
+ 
+ def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
+diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
+index 7732ff7cc852..41fc28ff372d 100644
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -19,18 +19,24 @@
+ import torch
+ from torch import nn
+ 
+-from vllm.config import CacheConfig, VllmConfig
++from vllm.config import (
++    CacheConfig,
++    VllmConfig,
++    get_current_vllm_config_or_none,
++    get_layers_from_vllm_config,
++)
+ from vllm.config.cache import CacheDType
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+-from vllm.utils.math_utils import cdiv, round_up
++from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionCGSupport,
+     AttentionMetadata,
+     AttentionMetadataBuilder,
+     CommonAttentionMetadata,
++    MultipleOf,
+ )
+ from vllm.v1.attention.backends.utils import (
+     PAD_SLOT_ID,
+@@ -44,6 +50,7 @@
+     AttentionSpec,
+     KVCacheLayerConfig,
+     KVCacheLayout,
++    KVCacheSpec,
+     MLAAttentionSpec,
+     SparseCacheRole,
+ )
+@@ -818,6 +825,24 @@ def get_impl_cls():
+     def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
+         return QSAIndexerMetadataBuilder
+ 
++    @classmethod
++    def get_supported_kernel_block_sizes(
++        cls, kv_cache_spec: KVCacheSpec | None = None
++    ) -> list[int | MultipleOf]:
++        """Align the shared attention block to every ring and compression group."""
++        config = get_current_vllm_config_or_none()
++        if kv_cache_spec is not None or config is None:
++            # Per-cache kernels consume the already planned pages directly.
++            return super().get_supported_kernel_block_sizes(kv_cache_spec)
++        caches = get_layers_from_vllm_config(
++            config,
++            _QSAIndexerCache,  # type: ignore[type-abstract]
++        )
++        alignment = math.lcm(
++            *(cache.get_block_size_alignment(config) for cache in caches.values())
++        )
++        return [MultipleOf(alignment)]
++
+     @classmethod
+     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+         # QSA pages are packed beside the main KV pages within each block.
+@@ -875,6 +900,10 @@ def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+     def get_attn_backend(self) -> type[AttentionBackend]:
+         return QSAIndexerBackend
+ 
++    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
++        """Keep whole compression groups in each compressed-key page."""
++        return self.compress_ratio
++
+ 
+ class QSARawKeyCache(_QSAIndexerCache):
+     """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
+@@ -907,14 +936,17 @@ def rope_position_cache(self) -> torch.Tensor | None:
+             return None
+         return self.kv_cache[..., self.rope_position_offset :].view(torch.int64)
+ 
++    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
++        """Round the span up to a power of two for the attention block-size LCM."""
++        return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
++
+     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+         # Hold the open group's committed keys plus every row a speculative
+-        # step stores before acceptance is known, rounded up to whole groups so
++        # step stores before acceptance is known, rounded up to a power of two so
+         # the ring divides the attention block size (it joins the LCM that sets
+-        # the scheduler block size). Anything narrower lets a rejected draft row
++        # the attention block size). Anything narrower lets a rejected draft row
+         # overwrite a committed key the next step needs to close the group.
+-        span = self.compress_ratio + vllm_config.num_speculative_tokens
+-        capacity = round_up(span, self.compress_ratio)
++        capacity = self.get_block_size_alignment(vllm_config)
+         assert self.cache_config.block_size % capacity == 0, (
+             f"QSA ring capacity {capacity} must divide the attention block "
+             f"size {self.cache_config.block_size}"
