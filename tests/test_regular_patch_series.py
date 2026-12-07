@@ -415,6 +415,17 @@ class PatchSeriesTests(unittest.TestCase):
         self.assertIn("Already present", result.stdout)
         self.assertFalse((self.source / path.replace("qsa_indexer", "qsa_cache")).exists())
 
+    def test_dynamic_moe_preserves_amd_kernel_configuration(self):
+        upstream, updated = self.apply_upstream_excerpt(
+            "08-pr54617.patch", "vllm/config/kernel.py", "kernel_amd_upstream.py",
+            hunk_terms=("nvfp4_moe_dynamic_max_tokens: int",),
+        )
+        start = updated.index("    nvfp4_moe_dynamic_max_tokens:")
+        end = updated.index("    moe_backend:", start)
+        self.assertIn("nvfp4_moe_dynamic_w4a16_backend:", updated[start:end])
+        self.assertIn("nvfp4_moe_dynamic_w4a4_backend:", updated[start:end])
+        self.assertEqual(updated[:start] + updated[end:], upstream)
+
     def test_unquantized_backend_preserves_rdna_prefill_setting(self):
         upstream, updated = self.apply_upstream_excerpt(
             "10-pr59021.patch", "vllm/config/kernel.py",
