@@ -19,3 +19,4 @@
 20-pr66909.patch
 21-pr60226-static-rows.patch
 22-pr69214.patch
+23-cutlass-nvfp4-fc1-scale.patch
