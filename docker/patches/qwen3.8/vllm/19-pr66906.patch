@@ -5,17 +5,17 @@ Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
 Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
 
 diff --git a/.buildkite/test_areas/distributed.yaml b/.buildkite/test_areas/distributed.yaml
-index fa320108c849d33b184360f44846932b82d5814c..caaccc3e75938b575f308b7d502a4b5c07edbeaf 100644
+index a793d80a9dcd7f315010d33979d28262a2ead1a2..a64672d963a952e9f53158fd266ccc0395c98226 100644
 --- a/.buildkite/test_areas/distributed.yaml
 +++ b/.buildkite/test_areas/distributed.yaml
-@@ -605,6 +605,7 @@ steps:
-     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
-     - pytest -v -s tests/v1/attention/test_shardq.py
+@@ -776,6 +776,7 @@ steps:
+   commands:
+     - export NCCL_CUMEM_HOST_ENABLE=0
      - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
 +    - pytest -v -s tests/distributed/test_mla_query_gather.py
-     - pytest -v -s tests/v1/distributed/test_dbo.py
      - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
-     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
+   mirror:
+     amd:
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
 index 8b611f9de958690eb83e5623cdf15c20c0899bae..9c13f9d50f52c084519d8a3f893b2bf38d53b4c1 100644
 --- a/docs/serving/context_parallel_deployment.md
