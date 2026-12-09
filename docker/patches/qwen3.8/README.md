@@ -46,6 +46,11 @@ The vLLM order is:
 15. Support NVIDIA Nemotron Labs Dory2.0 models, including gated delta
     product layers, per-request recurrent loop counts, and prefix caching
     by loop count. [vLLM #69214](https://github.com/vllm-project/vllm/pull/69214)
+16. Pass the shared FC1 activation scale as a scalar when FlashInfer CUTLASS
+    receives pre-quantized NVFP4 tokens. vLLM repeats the same calibrated scale
+    for each expert during weight preparation. A vector selects per-expert
+    scaling in FlashInfer and prevents both Gemma NVFP4 recipes from starting.
+    [FlashInfer #10373](https://github.com/flashinfer-ai/flashinfer/pull/10373)
 
 Disk-offloaded PLE tables from
 [#59958](https://github.com/vllm-project/vllm/pull/59958) are supplied by upstream

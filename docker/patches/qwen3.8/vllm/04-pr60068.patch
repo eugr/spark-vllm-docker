@@ -341,12 +341,12 @@ index ad6afcfcec41c32b78a279010634938b828991a5..b2ea97ca15544277367f75f886e39aa2
      vllm_config = SimpleNamespace(
          speculative_config=speculative_config,
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index 1d11f352532af1e3af4c73cc4141aedaadaa18e4..133de52125db68c103b788e4b3d7f766e810a3f6 100644
+index 391bb7514ffdfe656248153b1e4b8bbfd5aee8c4..4fbdbee0c2b2a8099ee7b05af58e8c620671ad03 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
-@@ -697,6 +697,18 @@ class SpeculativeConfig:
-     """Whether to adaptively size the draft-verification budget from per-request
-     confidence. Currently only supported for method="dspark"."""
+@@ -653,6 +653,18 @@ class SpeculativeConfig:
+     Mamba layers then reserve no per-draft state blocks. Keep the configured
+     drafter and its KV cache layout for transfer to the decode instance."""
 
 +    draft_confidence_threshold: float | None = Field(default=None, gt=0.0, le=1.0)
 +    """While a single request is decoding, stop autoregressive drafting once its

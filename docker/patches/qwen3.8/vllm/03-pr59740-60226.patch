@@ -646,13 +646,13 @@ index 000000000000..a3ca9208eee9
 +    assert reduced > 1.0
 +    assert reduced >= 0.9 * stock
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index 1c567e9354f1..525d4fa2c8c6 100644
+index 38e8361ec9c9bcd498fdd0828d689cf9f18c2649..391bb7514ffdfe656248153b1e4b8bbfd5aee8c4 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
-@@ -556,6 +556,24 @@ class SpeculativeConfig:
+@@ -543,6 +543,24 @@ class SpeculativeConfig:
      O(2 * tp_size) per token. Only applies to greedy draft selection in
      non-tree speculation."""
- 
+
 +    draft_token_map: str | None = None
 +    """Path to a list of target token ids that the drafter may propose
 +    (FR-Spec). The drafter's shared lm_head is restricted to these rows, which
@@ -674,10 +674,10 @@ index 1c567e9354f1..525d4fa2c8c6 100644
      # Ngram proposer configuration
      prompt_lookup_max: int | None = Field(default=None, ge=1)
      """Maximum size of ngram token window when using Ngram proposer. Defaults
-@@ -1488,6 +1506,14 @@ class SpeculativeConfig:
+@@ -1569,6 +1587,14 @@ class SpeculativeConfig:
                  )
          config_cls.apply_options(self)
- 
+
 +        if self.draft_token_map is None and self.draft_token_map_dynamic_rows > 0:
 +            raise ValueError("draft_token_map_dynamic_rows requires draft_token_map.")
 +
@@ -686,9 +686,9 @@ index 1c567e9354f1..525d4fa2c8c6 100644
 +                f"draft_token_map requires method 'mtp', got {self.method!r}."
 +            )
 +
-         if self.prefill_context_kv_only:
-             if not config_cls.projects_context_kv:
-                 raise ValueError(
+         if self.prefill_context_kv_only and not config_cls.projects_context_kv:
+             raise ValueError(
+                 "prefill_context_kv_only is not supported with speculative "
 diff --git a/vllm/model_executor/layers/draft_vocab.py b/vllm/model_executor/layers/draft_vocab.py
 new file mode 100644
 index 000000000000..6c6825a0f5ac
