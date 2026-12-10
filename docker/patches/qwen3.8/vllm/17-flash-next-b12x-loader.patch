@@ -22,10 +22,10 @@ Route scoped transfers through upstream copy_weight_ after mmap prefaulting.
 
 diff --git a/tests/model_executor/model_loader/test_flash_next_b12x_loader.py b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a0392538c333
+index 0000000000000000000000000000000000000000..dcfab6ede2e0eac047add9aaa26351c115cb1590
 --- /dev/null
 +++ b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,604 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Real-tensor regressions for the regular Flash Next loader backport.
@@ -506,7 +506,7 @@ index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a039
 +    registry = {"safetensors": loaders.default}
 +    get_loader = definitions(
 +        "vllm/model_executor/model_loader/__init__.py",
-+        {"get_model_loader"},
++        {"get_model_loader", "get_model_loader_cls"},
 +        dict(_LOAD_FORMAT_TO_MODEL_LOADER=registry),
 +    ).get_model_loader
 +    assert type(get_loader(LoadConfig(load_format="safetensors"))) is loaders.default
@@ -527,12 +527,15 @@ index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a039
 +    for name in (
 +        "mtp.layers.0.weight",
 +        "model.language_model.mtp.layers.0.weight",
++    ):
++        assert not unused(name)
++    for name in (
 +        "model.language_model.embed_tokens.weight",
 +        "lm_head.weight",
 +        "mtp.shared_head.head.weight",
++        "model.language_model.layers.0.weight",
++        "visual.patch_embed.weight",
 +    ):
-+        assert not unused(name)
-+    for name in ("model.language_model.layers.0.weight", "visual.patch_embed.weight"):
 +        assert unused(name)
 +
 +
@@ -753,10 +756,10 @@ index 680e587285c8be9b2e27e1672d33cb0bc2fabfd6..049f0eac249afc6d5495f69dcf5c867d
              # move indexing boundaries
              boundary += shard_size
 diff --git a/vllm/model_executor/model_loader/__init__.py b/vllm/model_executor/model_loader/__init__.py
-index ef97147378e34e780f4361c47474a355c53a973e..7125914eba2b7320aeb4ed7dce6ca8f18d5ec7c8 100644
+index 630f887f23c1500ab0d1f14fbf03ebd97163088b..a6205c5c8ad56137652f12f1466f9a5580a6797b 100644
 --- a/vllm/model_executor/model_loader/__init__.py
 +++ b/vllm/model_executor/model_loader/__init__.py
-@@ -38,6 +38,7 @@ logger = init_logger(__name__)
+@@ -40,6 +40,7 @@ logger = init_logger(__name__)
  # if a new load format is added here
  LoadFormats = Literal[
      "auto",
@@ -1073,16 +1076,19 @@ index 7c6d435bf5e379f4ce1fb493163385752fc38a22..ae6e4ea71853d3ace12a6dfabc6fe2f8
  
  def _extent(t: torch.Tensor) -> int:
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index c5e72e08c0e3614937ee291f038bfb8c95713a90..0918b4501ec711a4e1c165bb1d52193d1ff05f34 100644
+index be89a8c29b0b99cb951b27b92bcaa9551c1d0ed5..cf16cff675b361b09769682f1682b00dac67c8ad 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -469,6 +469,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-     ) -> torch.Tensor | None:
+@@ -506,6 +506,13 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         )
          return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
  
 +    @staticmethod
 +    def is_unused_checkpoint_weight(name: str) -> bool:
-+        return _remap_mtp_weight_name(name) is None
++        remapped = _remap_mtp_weight_name(name)
++        return remapped is None or remapped.startswith(
++            ("lm_head.", "model.embed_tokens.")
++        )
 +
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
          def remap_weight_names():

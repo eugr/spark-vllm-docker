@@ -65,7 +65,15 @@ if len(os.environ.get("TORCH_CUDA_ARCH_LIST", "").replace(";", " ").split()) > 1
   endif()
 """
     content = helper.read_text()
-    if signature + per_device not in content:
+    # Newer vLLM selects a kernel image per target and reconciles compatible
+    # family images across targets. Keep that selector intact.
+    if 'include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")' in content:
+        selector = (helper.parent / "cuda_archs.cmake").read_text()
+        native_loop = signature + "  set(_selected)\n  foreach(_tgt IN LISTS TGT_CUDA_ARCHS)\n"
+        if native_loop not in selector:
+            raise SystemExit("Unrecognized CUDA target selector in cmake/cuda_archs.cmake")
+        print("Using upstream per-target CUDA architecture selection")
+    elif signature + per_device not in content:
         if content.count(signature) != 1:
             raise SystemExit("Expected one cuda_archs_loose_intersection function in cmake/utils.cmake")
         helper.write_text(content.replace(signature, signature + per_device, 1))

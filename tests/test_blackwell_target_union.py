@@ -50,6 +50,25 @@ endfunction()
         self.patch("10.3a;12.0a;12.1a")
         self.assertEqual(first, self.helper.read_text())
 
+    def test_native_split_selector_is_preserved(self):
+        include = 'include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")\n'
+        self.helper.write_text(include)
+        selector = self.helper.with_name("cuda_archs.cmake")
+        native = SIGNATURE + """
+  set(_selected)
+  foreach(_tgt IN LISTS TGT_CUDA_ARCHS)
+    list(APPEND _selected ${_tgt})
+  endforeach()
+  set(${OUT_CUDA_ARCHS} ${_selected} PARENT_SCOPE)
+endfunction()
+"""
+        selector.write_text(native)
+        for _ in range(2):
+            self.patch("10.3a 12.0a 12.1a")
+            self.assertEqual(self.helper.read_text(), include)
+            self.assertEqual(selector.read_text(), native)
+            self.assertIn("10.3;11.0;12.0;12.1", (self.root / "CMakeLists.txt").read_text())
+
     @unittest.skipUnless(shutil.which("cmake"), "requires CMake")
     def test_per_device_selection_preserves_exact_and_ptx_constraints(self):
         self.patch("10.3a 12.0a 12.1a")

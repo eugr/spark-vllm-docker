@@ -81,6 +81,18 @@ upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
 
+The December 9 regular stack targets vLLM
+`f6313a38f91b86a0bfb64e1a3899620fe9570ce5` and FlashInfer
+`f1d6774a7565e5fe4645d80833353ae399ef643a`. The vendored PR heads are
+unchanged. Patch 21 carries the current #60226 revision on top of patch 03.
+Patch 03 preserves the target's shared-head assertion on AMD and NVIDIA.
+Patch 16 retains the GPU worker's peak-tracking imports. Patch 17 skips
+checkpoint reads for the embeddings and output head that Qwen4 MTP shares
+with its target, and exercises lazy loader selection through
+`get_model_loader_cls`. Closed, unmerged #54912, #59021 and #60646 remain
+necessary for QSA ring sizing, independent linear backend selection and CSF
+scale decoding respectively.
+
 The December 4 regular series applied to vLLM
 `2dab11399a5f302f93101fc696284640974564d0` and FlashInfer
 `66180d5d4d9ecd6dce29584f90f1272eeb52dbe6`. The vendored PR heads are

@@ -1933,7 +1933,7 @@ index c7877bc966f7..a1037f3cb3e7 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/models/qwen4_exp/amd/mtp.py b/vllm/models/qwen4_exp/amd/mtp.py
-index 8d530932c1e2e5620b642d9dd86d03315c077171..b865243c7146f482ebd082c7369a8e95846933b3 100644
+index 5688942dc04b80d8d80dd2c9bbdc012e3dfde168..8918681ea9a6b7cc97c8420327a1f8d98b6cfcc8 100644
 --- a/vllm/models/qwen4_exp/amd/mtp.py
 +++ b/vllm/models/qwen4_exp/amd/mtp.py
 @@ -23,6 +23,7 @@ from transformers import Qwen4ExpTextConfig
@@ -1944,25 +1944,25 @@ index 8d530932c1e2e5620b642d9dd86d03315c077171..b865243c7146f482ebd082c7369a8e95
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -426,6 +427,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-             )
+@@ -435,6 +436,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         self.lm_head: ParallelLMHead | None = None
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
 +        self.draft_vocab = DraftVocab(self.logits_processor, config.vocab_size)
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -456,7 +458,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-     def compute_logits(
-         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
-     ) -> torch.Tensor | None:
+@@ -468,7 +470,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         assert self.lm_head is not None, (
+             "lm_head must be shared from the target model before inference"
+         )
 -        return self.logits_processor(self.lm_head, hidden_states)
 +        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
          def remap_weight_names():
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 6c5026b0ae37..d3d35430783d 100644
+index fa2f11bc9e7f2b1a474d4d024155f6d33ae08afa..be89a8c29b0b99cb951b27b92bcaa9551c1d0ed5 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -24,6 +24,7 @@ from vllm import envs
@@ -1973,18 +1973,18 @@ index 6c5026b0ae37..d3d35430783d 100644
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -441,6 +442,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-             )
+@@ -469,6 +470,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         self.lm_head: ParallelLMHead | None = None
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
 +        self.draft_vocab = DraftVocab(self.logits_processor, config.vocab_size)
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -471,7 +473,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-     def compute_logits(
-         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
-     ) -> torch.Tensor | None:
+@@ -502,7 +504,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         assert self.lm_head is not None, (
+             "lm_head must be shared from the target model before inference"
+         )
 -        return self.logits_processor(self.lm_head, hidden_states)
 +        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
  
