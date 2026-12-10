@@ -837,6 +837,9 @@ class PatchSeriesTests(unittest.TestCase):
         namespace = {
             "envs": SimpleNamespace(VLLM_TRIM_HOST_HEAP_AFTER_LOAD=True),
             "set_current_vllm_config": lambda config: nullcontext(),
+            "_MAX_SPLIT_SIZE_MB": 20,
+            "get_world_group": lambda: SimpleNamespace(barrier=lambda: events.append("barrier")),
+            "release_checkpoint_page_cache": lambda: events.append("release"),
             "trim_host_heap": lambda: events.append("trim"),
             "logger": Mock(), "format_gib": str, "has_ec_transfer": lambda: True,
             "get_ec_transfer": lambda: SimpleNamespace(
@@ -850,7 +853,10 @@ class PatchSeriesTests(unittest.TestCase):
                     events.clear()
                     namespace["envs"].VLLM_TRIM_HOST_HEAP_AFTER_LOAD = enabled
                     worker = namespace["Worker"]()
-                    worker.vllm_config = SimpleNamespace(weight_transfer_config=None)
+                    worker.vllm_config = SimpleNamespace(
+                        weight_transfer_config=None,
+                        load_config=SimpleNamespace(release_weight_page_cache=True),
+                    )
                     worker._maybe_get_memory_pool_context = lambda **kw: nullcontext()
                     worker._scoped_allocator_max_split = lambda **kw: nullcontext()
                     worker._external_weight_charges = SimpleNamespace(
@@ -865,6 +871,7 @@ class PatchSeriesTests(unittest.TestCase):
                     worker.load_model()
                     self.assertEqual(events, ["track", "load", "tracked"]
                                      + (["trim"] if enabled else [])
+                                     + ["barrier", "release"]
                                      + (["budget"] if fallback else [])
                                      + ["services", "threads"])
                     if fallback:

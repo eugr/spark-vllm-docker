@@ -173,6 +173,18 @@ class SWADivisorSelectionTests(unittest.TestCase):
                 "divisor_of=None if shared_page else block_size", "divisor_of=None",
             ))
 
+    def test_hybrid_page_keeps_primary_divisor(self):
+        source = (PROJECT_DIR / "tests/fixtures/qwen38-patch-series/"
+                  "swa_layer_config_upstream.py").read_text().replace(
+            "            sw_block_size =",
+            "            divisor_of = None if shared_page else block_size\n"
+            "            sw_block_size =",
+        ).replace("divisor_of=None if shared_page else block_size,", "divisor_of=divisor_of,")
+        self.assertEqual(PATCHER.patch_source(source)[0], source)
+        with self.assertRaises(PATCHER.PatchError):
+            PATCHER.patch_source(source.replace("divisor_of = None if shared_page else block_size",
+                                                "divisor_of = None"))
+
     def test_divisor_fix_is_kept_without_layering_old_fallback(self):
         patched, message = PATCHER.patch_source(UPSTREAM_WITH_DIVISOR)
         self.assertEqual(patched, UPSTREAM_WITH_DIVISOR)
