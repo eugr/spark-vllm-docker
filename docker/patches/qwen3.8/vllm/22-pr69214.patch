@@ -935,11 +935,11 @@ index 0000000000000000000000000000000000000000..21e9280e0d73f4d11648f79190932657
 +    config.save_pretrained(tmp_path)
 +    assert Dory2Config.from_pretrained(tmp_path).per_tensor_quantization == marker
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
-index 4c5edb975e46b29b039338372709a3ab5658d2e3..07b92f3806c440f12ac0d49c436009c1ad7d760e 100644
+index f4975f75..64bfa2e7 100644
 --- a/vllm/config/compilation.py
 +++ b/vllm/config/compilation.py
-@@ -981,6 +981,7 @@ class CompilationConfig:
-         "vllm::qwen4_exp_qsa_prepare_with_output",
+@@ -957,6 +957,7 @@ class CompilationConfig:
+         "vllm::zaya_cca",
          "vllm::linear_attention",
          "vllm::qwen_gdn_attention_core",
 +        "vllm::gated_delta_product_core",

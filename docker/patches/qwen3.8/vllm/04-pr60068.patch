@@ -364,10 +364,10 @@ index 391bb7514ffdfe656248153b1e4b8bbfd5aee8c4..4fbdbee0c2b2a8099ee7b05af58e8c62
      """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
      to only store the drafter's context K/V, which the decode instance reads:
 diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
-index 350271e0e95fd998efb79de228a6f64f506218ee..d1b87d9c2128c530170e250b7909cb0fc7e26502 100644
+index ff727dfd..91609619 100644
 --- a/vllm/config/vllm.py
 +++ b/vllm/config/vllm.py
-@@ -753,6 +753,23 @@ class VllmConfig:
+@@ -829,6 +829,23 @@ class VllmConfig:
          max_num_seqs = self.scheduler_config.max_num_seqs
          speculative_config = self.speculative_config
          num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
@@ -391,10 +391,10 @@ index 350271e0e95fd998efb79de228a6f64f506218ee..d1b87d9c2128c530170e250b7909cb0f
          if (
              speculative_config is None
              or not speculative_config.uses_dynamic_speculative_decoding()
-@@ -1190,6 +1207,42 @@ class VllmConfig:
+@@ -1280,6 +1297,42 @@ class VllmConfig:
          )
          speculative_config.num_speculative_tokens_per_batch_size = None
-
+ 
 +    def _verify_draft_confidence_threshold(self) -> None:
 +        spec = self.speculative_config
 +        if spec is None or spec.draft_confidence_threshold is None:
@@ -434,12 +434,12 @@ index 350271e0e95fd998efb79de228a6f64f506218ee..d1b87d9c2128c530170e250b7909cb0f
      def _normalize_piecewise_cudagraph_mode(
          self, *, breakable_cudagraph_enabled: bool
      ) -> None:
-@@ -1914,6 +1967,7 @@ class VllmConfig:
-             )
-
+@@ -2090,6 +2143,7 @@ class VllmConfig:
+             cc.custom_ops.append("+rotary_embedding")
+ 
          self._maybe_disable_dynamic_sd_for_data_parallel()
 +        self._verify_draft_confidence_threshold()
-
+ 
          if (
              self.attention_config.sparse_mla_prefill_workspace_factor is None
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py

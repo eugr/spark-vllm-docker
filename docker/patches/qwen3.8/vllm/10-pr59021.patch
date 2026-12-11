@@ -34,10 +34,10 @@ index b70e2451eb9b9cc4f804f138af4f9c40da7a118f..f59f8a939df4656c018d7757dff16095
      def _normalize_linear_backend(cls, value: Any) -> Any:
          if isinstance(value, str):
 diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
-index ee2bd37da5e41772b403007b083b88bfcec06886..ff2466af4a726a8d75361f120b770cbedc465aa5 100644
+index 6ff21e60..8f9cc55a 100644
 --- a/vllm/engine/arg_utils.py
 +++ b/vllm/engine/arg_utils.py
-@@ -573,6 +573,9 @@ class EngineArgs:
+@@ -556,6 +556,9 @@ class EngineArgs:
      sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
          KernelConfig.sparse_indexer_topk_backend
      )
@@ -45,9 +45,9 @@ index ee2bd37da5e41772b403007b083b88bfcec06886..ff2466af4a726a8d75361f120b770cbe
 +        KernelConfig.unquantized_linear_backend
 +    )
      all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
+     all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
      enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
-     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
-@@ -1900,6 +1903,15 @@ class EngineArgs:
+@@ -1932,6 +1935,15 @@ class EngineArgs:
          kernel_group.add_argument(
              "--sparse-indexer-topk-backend", **sparse_indexer_topk_kwargs
          )
@@ -60,10 +60,10 @@ index ee2bd37da5e41772b403007b083b88bfcec06886..ff2466af4a726a8d75361f120b770cbe
 +        kernel_group.add_argument(
 +            "--unquantized-linear-backend", **unquantized_linear_backend_kwargs
 +        )
-
+ 
          # vLLM arguments
          vllm_kwargs = get_kwargs(VllmConfig)
-@@ -2875,6 +2887,10 @@ class EngineArgs:
+@@ -2904,6 +2916,10 @@ class EngineArgs:
              kernel_config.linear_backend = self.linear_backend
          if self.sparse_indexer_topk_backend != "auto":
              kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
@@ -71,7 +71,7 @@ index ee2bd37da5e41772b403007b083b88bfcec06886..ff2466af4a726a8d75361f120b770cbe
 +            kernel_config.unquantized_linear_backend = (
 +                self.unquantized_linear_backend
 +            )
-
+ 
          # Transfer top-level ir_op_priority into KernelConfig.ir_op_priority
          for op_name, op_priority in asdict(self.ir_op_priority).items():
 diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
