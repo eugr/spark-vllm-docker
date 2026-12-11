@@ -81,6 +81,16 @@ upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
 
+The December 11 regular stack applies to vLLM
+`61fffbc9c81d802c8c0b61cc647f5291e6f59f5f` and FlashInfer
+`785218e74a1e70f9a32014d720b5fbac735ee46f`. All vendored PR heads still
+match the recorded revisions, including the #60226 update in patch 21.
+Patch 03 keeps DFlash's attention-context import and follows the AMD MTP
+import cleanup. Patches 04, 07 and 10 follow the target configuration changes,
+including the runtime default for FlashInfer autotuning. Patch 22 registers
+the Dory2 graph boundary in the target attention operator list. The cuDNN
+patcher skips both regular sources at these revisions.
+
 The December 9 regular stack targets vLLM
 `f6313a38f91b86a0bfb64e1a3899620fe9570ce5` and FlashInfer
 `f1d6774a7565e5fe4645d80833353ae399ef643a`. The vendored PR heads are
