@@ -1,0 +1,58 @@
+# Recipe: Qwen4-35B-A3B-NVFP4 (RadixArk ModelOpt quant, NVFP4 KV cache)
+# Experts-only NVFP4 W4A4 + FP8 PLE n-gram embedding; attention, MTP and vision stay BF16.
+# Uses vLLM's prebuilt vllm/vllm-openai:qwen4 image (Qwen4 MoE is not in vLLM main yet).
+# Its NVFP4 QSA KV cache rejects compute capability 12.1; mods/fix-cake-qsa-sm121 maps the Spark
+# to the package's sm_120a mma.sync program and JIT-builds it for compute_121a (the first start
+# compiles the kernels, cached in ~/.cache/flashinfer afterwards).
+#
+# Runs on one Spark (46.9 GB of weights). Measured at util 0.7: 2.69M-token KV pool (2.57x at the
+# full 1,048,576 context; FP8 KV gives 1.29M), ~35 tok/s single-stream decode, 5/5 needles at 163K tokens.
+# Two Sparks (a copy with cluster_only: true, tensor_parallel: 2, util 0.4): ~50-54 tok/s, 3.83M-token pool.
+
+recipe_version: "1"
+name: Qwen4-35B-A3B-NVFP4
+description: vLLM serving RadixArk/Qwen4-35B-A3B-NVFP4 with NVFP4 KV cache on DGX Spark (vllm/vllm-openai:qwen4)
+
+model: RadixArk/Qwen4-35B-A3B-NVFP4
+
+container: vllm/vllm-openai:qwen4
+pull_image: true
+
+solo_only: true
+
+mods:
+  - mods/use-official-vllm
+  - mods/fix-cake-qsa-sm121
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  gpu_memory_utilization: 0.7
+  max_model_len: 1048576
+  max_num_seqs: 4
+  max_num_batched_tokens: 8192
+  num_speculative_tokens: 3
+
+env:
+  VLLM_USE_RUST_FRONTEND: "1"
+
+command: |
+  vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
+    --host {host} \
+    --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --trust-remote-code \
+    --kv-cache-dtype nvfp4 \
+    --attention-config.indexer_kv_dtype fp8 \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --enable-chunked-prefill \
+    --enable-prefix-caching \
+    --disable-flashinfer-autotune \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":{num_speculative_tokens},"index_share_for_mtp_iteration":true}}' \
+    --reasoning-parser qwen4 \
+    --tool-call-parser qwen4 \
+    --enable-auto-tool-choice
