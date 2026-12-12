@@ -526,3 +526,23 @@ index 4bbd1802c..5ffe0aae6 100644
          elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
              thinker_config = config_dict.pop("thinker_config")
              kwargs.setdefault("name_or_path", str(model))
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -207,6 +207,9 @@
+             self.mtp_start_layer_idx,
+             self.num_mtp_layers,
+         )
++        # Expose the resolved draft quant config so the draft lm_head (built in
++        # Qwen4ExpMTP) is quantized like the checkpoint's MXFP8 lm_head.
++        self.draft_quant_config = draft_vllm_config.quant_config
+         # The proposer replaces this with the target model's buffer.
+         topk_indices_buffer = None
+         if getattr(config, "indexer_n_heads", None) is not None:
+@@ -438,6 +441,7 @@
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
++                quant_config=self.model.draft_quant_config,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
