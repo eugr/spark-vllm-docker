@@ -526,3 +526,16 @@ index 4bbd1802c..5ffe0aae6 100644
          elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
              thinker_config = config_dict.pop("thinker_config")
              kwargs.setdefault("name_or_path", str(model))
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -435,8 +435,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
+         if config.tie_word_embeddings:
+             self.lm_head = self.model.embed_tokens
+         else:
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
++                quant_config=self.quant_config,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
