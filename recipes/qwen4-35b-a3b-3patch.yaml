@@ -1,0 +1,58 @@
+# Recipe: Qwen4-35B-A3B NVFP4 with DFlash2 (K=7) on a single DGX Spark.
+# Download the draft model first: ./hf-download.sh RadixArk/Qwen4-35B-A3B-Dflash2
+# (--setup fetches only the target checkpoint). See mods/qwen4-35b-a3b-3patch/README.md.
+
+recipe_version: "1"
+name: Qwen4-35B-A3B NVFP4 + DFlash2 K=7 (3 Python patches)
+description: Single DGX Spark. NVFP4 Marlin experts, FP8 attention and KV cache, DFlash2 K=7, three SHA-256 verified Python patches, zero custom CUDA.
+model: kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn
+container: myllmbox/qwen4-35b-a3b-vllm@sha256:0ce8fa44f839e35f36d061eac777957f6a6a112efb13aace53304572237e6b34
+pull_image: true
+solo_only: true
+mods:
+  - mods/qwen4-35b-a3b-3patch
+defaults:
+  host: "0.0.0.0"
+  port: 8000
+  gpu_memory_utilization: 0.75
+  max_model_len: 262144
+env:
+  W5_DENSE_SPLIT: "128"
+  W5_NO_DEPTH_OBSERVE: "1"
+  VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+  VLLM_MARLIN_USE_ATOMIC_ADD: "0"
+  TORCH_CUDA_ARCH_LIST: "12.1a"
+  FLASHINFER_CUDA_ARCH_LIST: "12.1a"
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  MALLOC_MMAP_THRESHOLD_: "65536"
+  MALLOC_TRIM_THRESHOLD_: "131072"
+  VLLM_USE_RUST_FRONTEND: "1"
+  MBX_DEPTH_MODE: "off"
+  MBX_DEPTH_SYNCFREE: "1"
+  MBX_DFLASH_DRAFT_HEAD: "nvfp4"
+command: |
+  taskset -c 5-9,15-19 vllm serve kenwaylabs/Qwen4-35B-A3B-NVFP4-FP8-Attn \
+    --revision 629eca1696ea76aa640a5aee0b5cd9945480eccf \
+    --served-model-name qwen \
+    --host {host} \
+    --port {port} \
+    --trust-remote-code \
+    --moe-backend marlin \
+    --kv-cache-dtype fp8 \
+    --attention-config.indexer_kv_dtype fp8 \
+    --engram-config '{{"cpu_offload":false,"disk_offload":false}}' \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-batched-tokens 32768 \
+    --max-num-seqs 16 \
+    --enable-chunked-prefill \
+    --enable-prefix-caching \
+    --disable-flashinfer-autotune \
+    --compilation-config '{{"cudagraph_mode":"FULL_AND_PIECEWISE"}}' \
+    --speculative-config '{{"num_speculative_tokens": 7, "method": "dflash", "model": "RadixArk/Qwen4-35B-A3B-Dflash2", "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "draft_sample_method": "probabilistic", "rejection_sample_method": "block", "kv_cache_dtype": "bfloat16", "quantization_config": {{"targets": {{"re:.*\\.mlp\\.(gate_up_proj|down_proj)$": "nvfp4_weight_only", "re:.*\\.fc$": "nvfp4_weight_only", "re:.*\\.self_attn\\.(qkv_proj|o_proj)$": "fp8_per_block"}}}}}}' \
+    --tool-call-parser qwen4 \
+    --reasoning-parser qwen4 \
+    --enable-auto-tool-choice \
+    --override-generation-config '{{"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0,"presence_penalty":0.0,"repetition_penalty":1.0}}' \
+    --mamba-ssm-cache-dtype bfloat16 \
+    --block-size 2176
