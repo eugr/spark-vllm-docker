@@ -88,3 +88,26 @@ QWEN38_FLASH_NEXT_CLUSTER_TP="2"
 QWEN38_FLASH_NEXT_CLUSTER_ARGS=(
     "--additional-config '{\"ple_table_memory\":\"device\"}'"
 )
+
+# ==============================================================================
+# qwen4-35b-nvfp4-nomod
+# README Reference: CHANGELOG 2026-12-12 (Qwen4-35B-A3B NVFP4, no-mod solo recipe)
+# ==============================================================================
+QWEN4_NOMOD_MODEL="local-inference-lab/Qwen4-35B-A3B-NVFP4"
+QWEN4_NOMOD_CONTAINER="vllm-node"
+QWEN4_NOMOD_MOD="mods/fix-cutlass-dsl-memory"
+QWEN4_NOMOD_ARGS=(
+    "--tokenizer-mode qwen4"
+    "--reasoning-parser qwen4"
+    "--tool-call-parser qwen4"
+    "--enable-auto-tool-choice"
+    "--kv-cache-dtype fp8"
+    "--load-format instanttensor"
+    "--trust-remote-code"
+    "--tensor-parallel-size 1"
+    "--max-num-seqs 4"
+    "--max-num-batched-tokens 4096"
+    "--gpu-memory-utilization 0.8"
+    "--port 8000"
+    "--host 0.0.0.0"
+)

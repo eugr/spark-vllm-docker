@@ -342,6 +342,21 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-12
+
+Added a [Qwen4-35B-A3B NVFP4 no-mod recipe](recipes/qwen4-35b-nvfp4-nomod.yaml) for
+single DGX Spark. Current `vllm-node` builds register the `Qwen4MoeForConditionalGeneration`
+checkpoint and ship the `qwen4` tokenizer mode, renderer, and reasoning and tool-call
+parsers upstream, so [mods/qwen4](mods/qwen4/README.md) is redundant on them, and because
+that mod stops the launch when its patch no longer matches the installed package, the
+new recipe serves the same command without it.
+
+The recipe does apply [mods/fix-cutlass-dsl-memory](mods/fix-cutlass-dsl-memory/README.md),
+which raises `nvidia-cutlass-dsl` to the 4.8.0 release the installed vLLM pins. The image-wide
+pin is still 4.7.0, where `cutlass.memory` does not exist, so the Qwen4 HyperConnection CuTe
+DSL kernels the MTP draft model compiles abort the engine with
+`AttributeError: module 'cutlass' has no attribute 'memory'`.
+
 ### 2026-12-04
 
 Added a [Qwen4-35B-A3B NVFP4 recipe](recipes/qwen4-35b-nvfp4.yaml) for single DGX
@@ -2439,6 +2454,7 @@ The repository includes several pre-configured mods in the `mods/` directory:
 - **fix-qwen3.5-chat-template/** and **fix-qwen3.6-chat-template/**: Install fixed chat templates used by the Qwen3.5 and Qwen3.6 recipes.
 - **fix-qwen3.5-autoround/** and **fix-qwen35-tp4-marlin/**: Model-specific Qwen AutoRound and Marlin compatibility fixes. The Intel Qwen3-Coder-Next AutoRound recipe uses vLLM's built-in INC router support.
 - **fix-qwen3-coder-next/**: Qwen3-Coder-Next runtime and performance fixes.
+- **[fix-cutlass-dsl-memory/](mods/fix-cutlass-dsl-memory/README.md)**: Installs the CUTLASS DSL release the installed vLLM pins when the image's 4.7.0 pin lacks the `cutlass.memory` module the Qwen4, Kimi-K3, GLM5-Next, Ergo and MiniMax-M3 CuTe DSL kernels import. No-op once the image ships a new enough release.
 - **[qwen4/](mods/qwen4/README.md)**: Adds Qwen4 checkpoint registration, native chat rendering, reasoning, and tool calling.
 - **radixark-dspark/**: Routes Qwen DSpark checkpoints such as `RadixArk/Qwen3.8-27B-DSpark` to vLLM's Qwen3 DSpark loader instead of the DeepSeek-V4 loader.
 - **dspark-instanttensor/**: Filters embedded `mtp.*` DSpark draft weights before InstantTensor or safetensors I/O, preventing a second full-checkpoint load.

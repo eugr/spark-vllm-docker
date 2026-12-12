@@ -1317,6 +1317,63 @@ verify_cluster_args() {
     fi
 }
 
+
+# Test: qwen4-35b-nvfp4-nomod matches expected configuration
+test_readme_qwen4_nomod() {
+    verify_recipe_args "qwen4-35b-nvfp4-nomod" \
+        "$QWEN4_NOMOD_MODEL" \
+        "$QWEN4_NOMOD_CONTAINER" \
+        "${QWEN4_NOMOD_ARGS[@]}"
+}
+
+# Test: qwen4-35b-nvfp4-nomod applies only the CuTe DSL bump
+# mods/qwen4 is redundant on current vllm-node builds, and mods/qwen4/run.sh exits
+# non-zero when git apply --check does not match, which aborts launch-cluster.sh.
+# The image ships nvidia-cutlass-dsl 4.7.0 while the Qwen4 HyperConnection CuTe DSL
+# kernels need cutlass.memory (>= 4.8), so the DSL mod is required for the MTP draft.
+test_qwen4_nomod_mods() {
+    local recipe_file="$PROJECT_DIR/recipes/qwen4-35b-nvfp4-nomod.yaml"
+    log_test "Launch command: qwen4-35b-nvfp4-nomod applies only $QWEN4_NOMOD_MOD"
+
+    if [[ ! -f "$recipe_file" ]]; then
+        log_skip "qwen4-35b-nvfp4-nomod.yaml not found"
+        return
+    fi
+
+    local output launch_cmd all_passed=true
+    output=$(run_recipe_dry_run "qwen4-35b-nvfp4-nomod" "solo")
+    launch_cmd=$(extract_launch_cmd "$output")
+
+    if ! recipe_has_mod "$recipe_file" "$QWEN4_NOMOD_MOD"; then
+        log_fail "Recipe: qwen4-35b-nvfp4-nomod must declare $QWEN4_NOMOD_MOD"
+        all_passed=false
+    fi
+    if ! echo "$launch_cmd" | grep -qE -- "--apply-mod [^ ]*$QWEN4_NOMOD_MOD"; then
+        log_fail "Launch command: qwen4-35b-nvfp4-nomod must apply $QWEN4_NOMOD_MOD"
+        log_verbose "  launch command: $launch_cmd"
+        all_passed=false
+    fi
+    if echo "$launch_cmd" | grep -qE -- "--apply-mod [^ ]*mods/qwen4( |$)"; then
+        log_fail "Launch command: qwen4-35b-nvfp4-nomod must not apply mods/qwen4"
+        log_verbose "  launch command: $launch_cmd"
+        all_passed=false
+    fi
+    if ! echo "$launch_cmd" | grep -qE -- "--solo"; then
+        log_fail "Launch command: qwen4-35b-nvfp4-nomod must launch in solo mode"
+        log_verbose "  launch command: $launch_cmd"
+        all_passed=false
+    fi
+    if ! echo "$launch_cmd" | grep -qE -- "-t $QWEN4_NOMOD_CONTAINER"; then
+        log_fail "Launch command: qwen4-35b-nvfp4-nomod must use $QWEN4_NOMOD_CONTAINER"
+        log_verbose "  launch command: $launch_cmd"
+        all_passed=false
+    fi
+
+    if [[ "$all_passed" == "true" ]]; then
+        log_pass "Launch command: qwen4-35b-nvfp4-nomod applies only $QWEN4_NOMOD_MOD"
+    fi
+}
+
 # Test: openai-gpt-oss-120b is solo-only
 test_readme_gpt_oss_cluster() {
     log_test "README match (cluster): openai-gpt-oss-120b is solo-only"
@@ -1655,6 +1712,8 @@ main() {
     test_readme_gpt_oss
     test_readme_minimax
     test_readme_glm_flash_mod
+    test_readme_qwen4_nomod
+    test_qwen4_nomod_mods
     echo ""
     
     # Cluster mode documentation verification tests
