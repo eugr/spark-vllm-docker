@@ -191,7 +191,8 @@ def markdown_report(card, graph=None, *, relative=False):
     lines += [table(["Host", "Total RAM", "Baseline used", "Ready used", "Ready growth", "Sampled peak used", "Peak growth"], rows), "",
               "## Rank storage and CUDA memory", "",
               "Model and allocator values are measured at readiness. Incomplete ranks may show an earlier KV allocation. "
-              "Model and KV values count unique backing storage. Other CUDA allocations include graph/workspace "
+              "Model and fixed KV values count unique backing storage. Extensible KV uses physically mapped bytes. "
+              "Other CUDA allocations include graph/workspace "
               "allocations visible to PyTorch; native/driver allocations can be outside these counters.", ""]
     rows = []
     for rank in card["ranks"]:
@@ -199,8 +200,10 @@ def markdown_report(card, graph=None, *, relative=False):
         model = rank.get("model_storage_at_ready") or {}
         cuda = rank.get("cuda_allocator_at_ready") or {}
         residual = rank.get("non_kv_torch_at_ready") or {}
+        kv_bytes = (kv["extensible"]["physical_bytes"] if kv.get("extensible")
+                    else (kv.get("storage") or {}).get("cuda_storage_bytes"))
         rows.append([process_label(rank), rank["host_id"], "yes" if rank.get("worker_ready") else "no", amount(model.get("cuda_storage_bytes")),
-                     amount((kv.get("storage") or {}).get("cuda_storage_bytes")),
+                     amount(kv_bytes),
                      amount(residual.get("other_allocated_bytes_including_graphs")),
                      amount(cuda.get("allocated_bytes")), amount(cuda.get("reserved_bytes"))])
     lines += [table(["Rank", "Host", "Ready", "Model CUDA", "KV CUDA", "Other CUDA", "CUDA allocated", "CUDA reserved"], rows), "",
@@ -242,6 +245,8 @@ def markdown_report(card, graph=None, *, relative=False):
                       ["Graph profiling estimate", amount(graphs.get("profiling_estimate_bytes"))],
                   ]), "", "The KV capacity ratio depends on this configuration, especially for hybrid models; "
                   "it is not a universal marginal cost per user token."]
+        if extensible := kv.get("extensible"):
+            lines += ["", f"Extensible KV cache: {extensible['committed_blocks']} of {extensible['reserved_blocks']} reserved blocks committed."]
         if graphs.get("captures"):
             lines += ["", "Graph capture deltas (not isolated graph-object sizes):", "",
                       table(["Capture", "Reported free-memory delta", "CUDA allocated delta", "CUDA reserved delta"],
