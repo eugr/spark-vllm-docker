@@ -357,6 +357,16 @@ pin is still 4.7.0, where `cutlass.memory` does not exist, so the Qwen4 HyperCon
 DSL kernels the MTP draft model compiles abort the engine with
 `AttributeError: module 'cutlass' has no attribute 'memory'`.
 
+Added a [Qwen4-35B-A3B NVFP4 cluster recipe](recipes/qwen4-35b-nvfp4-cluster.yaml) for two
+DGX Sparks: TP2 over the CX7 RoCE link, MTP speculative decoding, fp8 KV cache, fp16 GDN
+state cache, and the throughput knobs documented in [docs/QWEN4_CLUSTER.md](docs/QWEN4_CLUSTER.md),
+which also covers the launch verification and debugging playbook. The tuning follows
+published two-Spark benchmarks for the structurally identical Qwen3.6-35B-A3B-NVFP4
+(arXiv:2611.20289; rajatsadh24/dgx-spark-benchmarks), including why TP2 beats PP2 and
+coordinated DP on this hardware and why DFlash2 is documented as experimental rather than
+default. It uses the plain `vllm-node` image — the B12X stack pins CUTLASS DSL 4.7.0, which
+the Qwen4 CuTe DSL kernels cannot run on — and applies the same CuTe DSL mod on every node.
+
 ### 2026-12-04
 
 Added a [Qwen4-35B-A3B NVFP4 recipe](recipes/qwen4-35b-nvfp4.yaml) for single DGX
