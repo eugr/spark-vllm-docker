@@ -1,7 +1,7 @@
 Subject: [PATCH] Flash Next B12X checkpoint loading in the regular lane
 
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 0fda86a35419c9c70dbfada224c838c10fbb62ad
+Refresh-Base: b052dcda175ed3cd9c912dce9ee367c4a54db757
 
 Apply after 16-flash-next-fp4.patch.
 Reference: local-inference-lab/vllm
@@ -22,10 +22,10 @@ Route scoped transfers through upstream copy_weight_ after mmap prefaulting.
 
 diff --git a/tests/model_executor/model_loader/test_flash_next_b12x_loader.py b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcfab6ede2e0eac047add9aaa26351c115cb1590
+index 0000000000000000000000000000000000000000..0a0688d4aef78dc06ab44517f46549555e1a1792
 --- /dev/null
 +++ b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,625 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Real-tensor regressions for the regular Flash Next loader backport.
@@ -425,6 +425,7 @@ index 0000000000000000000000000000000000000000..dcfab6ede2e0eac047add9aaa26351c1
 +        dict(
 +            copy_weight_=transfer.copy_weight_,
 +            flush_weight_transfers=transfer.flush_weight_transfers,
++            is_sparse_patch_load=lambda: False,
 +        ),
 +    )
 +    writer = QueuedWriter()
@@ -436,6 +437,26 @@ index 0000000000000000000000000000000000000000..dcfab6ede2e0eac047add9aaa26351c1
 +        raise RuntimeError("load failed")
 +    funcs.default_weight_loader(target, torch.ones(4))
 +    torch.testing.assert_close(target, torch.ones(4))
++
++
++def test_sparse_composed_loader_flushes_before_masking(transfer):
++    funcs = definitions(
++        "vllm/model_executor/model_loader/weight_utils.py",
++        {"default_weight_loader", "composed_weight_loader", "_load_sparse_patch_composed"},
++        dict(
++            copy_weight_=transfer.copy_weight_,
++            flush_weight_transfers=transfer.flush_weight_transfers,
++            is_sparse_patch_load=lambda: True,
++        ),
++    )
++    writer = QueuedWriter()
++    target = torch.tensor([10.0, 20.0])
++    load = funcs.composed_weight_loader(
++        funcs.default_weight_loader, lambda p: p + 10, elementwise=True
++    )
++    with transfer.weight_transfer(writer):
++        load(target, writer.source(torch.tensor([float("nan"), 3.0])))
++        torch.testing.assert_close(target, torch.tensor([10.0, 13.0]))
 +
 +
 +def test_default_loader_finishes_before_weight_tracking(loaders, transfer):
@@ -724,10 +745,10 @@ index 7ef4d4707d3e3e3b0d204d28ce0eee1cf1ecfacb..c3dfc3809bf59992bb59cfb356f9c1ae
                  return True if return_success else None
 
 diff --git a/vllm/model_executor/layers/mamba/mamba_mixer2.py b/vllm/model_executor/layers/mamba/mamba_mixer2.py
-index 680e587285c8be9b2e27e1672d33cb0bc2fabfd6..049f0eac249afc6d5495f69dcf5c867d418b8bd9 100644
+index 120d941545f98ad396f5c0e86f100d698a79a9c0..eddd9c20752cabf9a570624d0c6fdeb4c2780d9c 100644
 --- a/vllm/model_executor/layers/mamba/mamba_mixer2.py
 +++ b/vllm/model_executor/layers/mamba/mamba_mixer2.py
-@@ -60,6 +60,7 @@ from vllm.model_executor.model_loader.weight_utils import (
+@@ -74,6 +74,7 @@ from vllm.model_executor.model_loader.weight_utils import (
  )
  from vllm.model_executor.parameter import BasevLLMParameter
  from vllm.model_executor.utils import set_weight_attrs
@@ -735,26 +756,22 @@ index 680e587285c8be9b2e27e1672d33cb0bc2fabfd6..049f0eac249afc6d5495f69dcf5c867d
  from vllm.platforms import current_platform
  from vllm.utils.torch_utils import (
      LayerNameType,
-@@ -245,13 +246,12 @@ def mamba_v2_sharded_weight_loader(
+@@ -264,12 +265,13 @@ def mamba_v2_sharded_weight_loader(
              #   seem to handle slices well.
              # https://github.com/python/mypy/issues/2410
              target_slice = param.data[boundary : (boundary + take), ...]
--            param.data[
--                boundary : (boundary + take), ...  # type: ignore[misc]
--            ] = loaded_weight[
--                loaded_start_idx : (
--                    loaded_start_idx + take
--                )  # type: ignore[misc]
--            ].view_as(target_slice)
+-            target_slice.copy_(
 +            copy_weight(
 +                target_slice,
-+                loaded_weight[loaded_start_idx : loaded_start_idx + take].view_as(
-+                    target_slice
-+                ),
-+            )
+                 loaded_weight[
+                     loaded_start_idx : (
+                         loaded_start_idx + take
+                     )  # type: ignore[misc]
+-                ].view(target_slice.shape)
++                ].view(target_slice.shape),
+             )
  
              # move indexing boundaries
-             boundary += shard_size
 diff --git a/vllm/model_executor/model_loader/__init__.py b/vllm/model_executor/model_loader/__init__.py
 index 630f887f23c1500ab0d1f14fbf03ebd97163088b..a6205c5c8ad56137652f12f1466f9a5580a6797b 100644
 --- a/vllm/model_executor/model_loader/__init__.py
@@ -1039,20 +1056,29 @@ index 013ba42a8fa7470e8520f7337b29d599aa4ed21d..f4cf32c8263f8666a9a4d046686c2510
          self.counter_after_loading_weights = time.perf_counter()
          logger.info_once(
 diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
-index 11d37a3b25f9fe678fc6227794a24ccc80adffb2..326ab93e95d6e51e55151776ba2abaab9603a658 100644
+index a64d58fb294b00a558e53a054ff986448934682e..8b06ca13e2947375cc749528b5abab32cd3456d6 100644
 --- a/vllm/model_executor/model_loader/weight_utils.py
 +++ b/vllm/model_executor/model_loader/weight_utils.py
-@@ -49,6 +49,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
+@@ -53,6 +53,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
      should_skip_weight,
  )
- from vllm.model_executor.utils import copy_weight_
+ from vllm.model_executor.utils import copy_weight_, is_sparse_patch_load
 +from vllm.model_executor.weight_transfer import flush_weight_transfers
  from vllm.platforms import current_platform
  from vllm.tracing import instrument
  from vllm.transformers_utils.repo_utils import hf_api, hf_fs
-@@ -1635,6 +1636,8 @@ def composed_weight_loader(
+@@ -1695,6 +1696,8 @@ def _load_sparse_patch_composed(
+     """
+     staging = torch.full_like(param.data, float("nan"))
+     loader(staging, loaded_weight)
++    if not staging.is_meta:
++        flush_weight_transfers()
+     changed = ~torch.isnan(staging)
+     param.data.copy_(torch.where(changed, fn(staging), param.data))
  
-     def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+@@ -1722,6 +1725,8 @@ def composed_weight_loader(
+             _load_sparse_patch_composed(loader, fn, param, loaded_weight)
+             return
          loader(param, loaded_weight)
 +        if not param.is_meta:
 +            flush_weight_transfers()

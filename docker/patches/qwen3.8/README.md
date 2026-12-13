@@ -81,6 +81,14 @@ upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
 
+The December 13 regular stack applies to vLLM
+`b052dcda175ed3cd9c912dce9ee367c4a54db757` and FlashInfer
+`4dccc37c68803818aa5b4bc2a765532fbe58d5a7`. All vendored PR heads
+match their recorded revisions. Patch 17 follows the upstream Mamba slice
+copy and flushes deferred checkpoint reads before the composed loader
+transforms dense weights or computes the sparse update mask. Patch 22
+registers the Dory2 graph boundary alongside the expanded Zaya operator list.
+
 The December 12 regular stack applies to vLLM
 `5f121cffb49909094ea8bc34ed6523656296afb0` and FlashInfer
 `e6ef468cd7ecd78036bd35bcb720618dfcc12115`. All vendored PR heads still
