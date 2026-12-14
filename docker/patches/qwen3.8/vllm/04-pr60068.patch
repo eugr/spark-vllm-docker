@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #60068] [MRV2][Spec Decode] Opt-in confidence stop for auto
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60068
 Upstream-Commit: 8ae78ccaf8825b3e55ab014e282c769902ca198c
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: b409a4f0d787fdddb75ec2e8ddb6dfcfd36235b7
+Refresh-Base: 5f121cffb49909094ea8bc34ed6523656296afb0
 
 Preserve both quantized draft-head and adaptive-depth documentation/tests.
 Use #60692's supports_decode_metadata_update API; confidence stopping
@@ -443,10 +443,10 @@ index ff727dfd..91609619 100644
          if (
              self.attention_config.sparse_mla_prefill_workspace_factor is None
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 68462b06217b1f59527d1d268278b78cae30b488..77d28f503093225b0ba71492b74942353706623d 100644
+index d28dda726fcecd0bba3fe05244ba513d7cd77b50..fcfc21c38cc509ba278b7a35f9a28f7784913ec9 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
-@@ -1429,6 +1429,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1457,6 +1457,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              num_draft_tokens_np = np.fromiter(
                  num_drafts_iter, dtype=np.int32, count=num_reqs
              )
@@ -467,8 +467,8 @@ index 68462b06217b1f59527d1d268278b78cae30b488..77d28f503093225b0ba71492b7494235
 +                max_query_len = int(num_scheduled_tokens.max())
              if self.adaptive_verification is not None:
                  num_toks = self.adaptive_verification.get_num_tokens(
-                     num_tokens_per_req, draft_tokens
-@@ -1879,6 +1894,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
+@@ -1919,6 +1934,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          )
          if batch_req_state is not None:
              num_toks = batch_req_state.num_tokens
@@ -476,7 +476,7 @@ index 68462b06217b1f59527d1d268278b78cae30b488..77d28f503093225b0ba71492b7494235
              if not batch_req_state.decode_graph_eligible:
                  # A query-length bound alone would admit a short prefill.
                  max_query_len = None
-@@ -2464,6 +2480,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2524,6 +2540,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          num_drafted = (draft_tokens != -1).sum(dim=-1)
          num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
          num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens

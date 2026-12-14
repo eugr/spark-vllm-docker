@@ -5,7 +5,7 @@ Upstream-PR: https://github.com/flashinfer-ai/flashinfer/pull/5943
 Upstream-Commit: 15c5c8d21388c118558c8370299204aa4b110ced
 Integration-Base: 431c9687f3bb9a048e194c74a178d7cfb02b1585
 Autotuner-Integration-Base: b1cc4f35a5e30bdf378ccb5f6c398ce154375774
-Refresh-Base: 25fab9d956e1c35b29552a877980d268f7dee3f2
+Refresh-Base: e6ef468cd7ecd78036bd35bcb720618dfcc12115
 
 Preserve upstream cold-chain and individual timing, dataclass overrides,
 and SM107 low-M GEMM dispatch. Preserve collective CUPTI fallback and
@@ -111,10 +111,10 @@ index 3c3a1a28..617db759 100644
                  check_ready=check_ready,
                  prepare=prepare,
 diff --git a/flashinfer/gemm/gemm_base.py b/flashinfer/gemm/gemm_base.py
-index 80339a31..68171562 100644
+index 3d90285b5ad814d8ac40bf3e5c1ea832abd2c228..529ee2c686ce314f09a5516f9c13421dc54b0c33 100644
 --- a/flashinfer/gemm/gemm_base.py
 +++ b/flashinfer/gemm/gemm_base.py
-@@ -7593,12 +7593,14 @@ def _check_mm_mxfp8_problem_size(
+@@ -7913,12 +7913,14 @@ def _check_mm_mxfp8_problem_size(
              f"K dimension mismatch in mm_mxfp8. got {a.shape[1]=}, {b.shape[0]=}"
          )
  
@@ -132,7 +132,7 @@ index 80339a31..68171562 100644
              f"got m={a.shape[0]}, n={b.shape[1]}, k={a.shape[1]}."
          )
  
-@@ -7746,18 +7748,31 @@ def _trtllm_gemm_mxfp8_requirement(
+@@ -8066,18 +8068,31 @@ def _trtllm_gemm_mxfp8_requirement(
      return True
  
  
@@ -171,7 +171,7 @@ index 80339a31..68171562 100644
      # CuTe DSL MXFP8 path currently expects swizzled 1D block scales
      # in F8_128x4 layout for both A and B.
      if a_descale.ndim != 1 or b_descale.ndim != 1:
-@@ -8003,6 +8018,11 @@ def _cute_dsl_gemm_mxfp8_runner(
+@@ -8323,6 +8338,11 @@ def _cute_dsl_gemm_mxfp8_runner(
      low_m_only: bool = False,
  ):
      """``low_m_only``: only the M <= 32 narrow-tile / split-K tactics (SM107)."""
@@ -183,7 +183,7 @@ index 80339a31..68171562 100644
      import cutlass
  
      from .kernels.dense_blockscaled_gemm_sm100 import (
-@@ -8812,6 +8832,9 @@ def _cute_dsl_mxfp8_runners(
+@@ -9138,6 +9158,9 @@ def _cute_dsl_mxfp8_runners(
      inputs: List[torch.Tensor],
  ) -> List[TunableRunner]:
      """Runners of ``mm_mxfp8(backend="cute-dsl")``; ``[0]`` is the untuned default."""
@@ -193,7 +193,7 @@ index 80339a31..68171562 100644
      from ..cute_dsl.availability import is_cute_dsl_experimental_available
  
      # Older DSLs lack cutlass.experimental; only the block-scaled runner remains.
-@@ -9240,7 +9263,8 @@ def mm_mxfp8(
+@@ -9566,7 +9589,8 @@ def mm_mxfp8(
  
      out: Optional[torch.Tensor]
          Out tensor, shape (m, n), bf16 or fp16. If provided, the result is written
@@ -203,7 +203,7 @@ index 80339a31..68171562 100644
          Defaults to ``None``.
  
      out_dtype: torch.dtype
-@@ -9261,7 +9285,17 @@ def mm_mxfp8(
+@@ -9587,7 +9611,17 @@ def mm_mxfp8(
            small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
            4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
          - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
@@ -222,7 +222,7 @@ index 80339a31..68171562 100644
          - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
            ``K % 128 == 0``, and swizzled 1D scales in the 128x4 layout.
          - The ``"trtllm"`` requires b to be quantized with 128x4 swizzle layout and shuffled.
-@@ -9508,11 +9542,12 @@ def mm_mxfp8(
+@@ -9834,11 +9868,12 @@ def mm_mxfp8(
  
      tuner = AutoTuner.get()
  
@@ -240,7 +240,7 @@ index 80339a31..68171562 100644
  
      runner, tactic = tuner.choose_one(
          custom_op="mxfp8_gemm",
-@@ -11637,6 +11672,17 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
+@@ -11963,6 +11998,17 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
      use_cold_l2_cache=True,
  )
  
@@ -256,8 +256,8 @@ index 80339a31..68171562 100644
 +)
 +
  
- @backend_requirement(
-     {
+ # bmm_mxfp8(backend="cudnn") inputs: A [b, m, k], B, A_scale, B_scale, out, workspace.
+ # The cuDNN graph reads A_scale as [b, pad128(m), pad4(k / 32)] for the profiled M,
 diff --git a/flashinfer/gemm/kernels/sm12x_mxfp8/__init__.py b/flashinfer/gemm/kernels/sm12x_mxfp8/__init__.py
 new file mode 100644
 index 00000000..624a232a

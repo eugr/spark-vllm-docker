@@ -81,10 +81,20 @@ upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
 ## Integration and refresh
 
-The December 11 regular stack applies to vLLM
-`61fffbc9c81d802c8c0b61cc647f5291e6f59f5f` and FlashInfer
-`785218e74a1e70f9a32014d720b5fbac735ee46f`. All vendored PR heads still
+The December 13 regular stack applies to vLLM
+`b052dcda175ed3cd9c912dce9ee367c4a54db757` and FlashInfer
+`4dccc37c68803818aa5b4bc2a765532fbe58d5a7`. All vendored PR heads
+match their recorded revisions. Patch 17 follows the upstream Mamba slice
+copy and flushes deferred checkpoint reads before the composed loader
+transforms dense weights or computes the sparse update mask. Patch 22
+registers the Dory2 graph boundary alongside the expanded Zaya operator list.
+
+The December 12 regular stack applies to vLLM
+`5f121cffb49909094ea8bc34ed6523656296afb0` and FlashInfer
+`e6ef468cd7ecd78036bd35bcb720618dfcc12115`. All vendored PR heads still
 match the recorded revisions, including the #60226 update in patch 21.
+Patch 04 retains the array-based adaptive verification call, and FlashInfer
+patch 02 preserves the cuDNN batched MXFP8 input handling.
 Patch 03 keeps DFlash's attention-context import and follows the AMD MTP
 import cleanup. Patches 04, 07 and 10 follow the target configuration changes,
 including the runtime default for FlashInfer autotuning. Patch 22 registers
