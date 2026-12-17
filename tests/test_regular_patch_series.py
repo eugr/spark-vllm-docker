@@ -330,6 +330,62 @@ class PatchSeriesTests(unittest.TestCase):
             "cutlass.memory.SmemAllocator()", "cutlass.utils.SmemAllocator()",
         ))
 
+    def test_mistral_large4_registers_only_local_routed_layers_for_eplb(self):
+        patch_name = "27-pr75379.patch"
+        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
+        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
+        _, updated = self.apply_upstream_excerpt(
+            patch_name, "vllm/models/mistral/mistral_large4/nvidia/model.py",
+            "mistral_large4_upstream.py",
+            ("+class MistralLarge4ForCausalLM", "+        self.moe_layers = ["),
+        )
+
+        class Decoder(SimpleNamespace):
+            pass
+
+        class MoE(SimpleNamespace):
+            pass
+
+        backbone = SimpleNamespace(layers=[], make_empty_intermediate_tensors=None)
+        namespace = {
+            "nn": SimpleNamespace(Module=type("Module", (), {})),
+            "SupportsEagle3": type("SupportsEagle3", (), {}),
+            "MixtureOfExperts": type("MixtureOfExperts", (), {}),
+            "MistralLarge4Model": Mock(return_value=backbone),
+            "MistralLarge4DecoderLayer": Decoder, "MistralMoE": MoE,
+            "maybe_prefix": Mock(), "PPMissingLayer": Mock, "LogitsProcessor": Mock(),
+            "get_pp_group": lambda: SimpleNamespace(is_last_rank=False),
+        }
+        exec("from __future__ import annotations\n" + updated, namespace)
+        model_cls = namespace["MistralLarge4ForCausalLM"]
+        self.assertTrue(issubclass(model_cls, namespace["MixtureOfExperts"]))
+        config = SimpleNamespace(
+            vocab_size=64, n_group=None, n_shared_experts=1, n_routed_experts=8,
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=config), quant_config=None,
+        )
+        backbone.layers = [Decoder(mlp=object()), object()]  # Dense and missing layers.
+        empty = model_cls(vllm_config=vllm_config)
+        self.assertEqual(empty.num_moe_layers, 0)
+        self.assertEqual(empty.num_physical_experts, 0)
+        self.assertEqual(empty.num_redundant_experts, 0)
+
+        counts = SimpleNamespace(num_experts=10, num_local_experts=5)
+        experts = [Mock(moe_config=counts) for _ in range(2)]
+        backbone.layers.extend(Decoder(mlp=MoE(experts=e)) for e in experts)
+        model = model_cls(vllm_config=vllm_config)
+        self.assertEqual(model.moe_layers, experts)
+        self.assertEqual(model.num_moe_layers, 2)
+        self.assertEqual(model.num_logical_experts, 8)
+        self.assertEqual(model.num_local_physical_experts, 5)
+        self.assertEqual(model.num_redundant_experts, 2)
+        model.update_physical_experts_metadata(15, 5)
+        self.assertEqual(model.num_physical_experts, 15)
+        self.assertEqual(model.num_redundant_experts, 7)
+        for layer in experts:
+            layer.update_expert_map.assert_called_once_with()
+
     def test_adaptive_mtp_preserves_upstream_module_and_prefix_cache_tests(self):
         upstream, updated = self.apply_upstream_excerpt(
             "04-pr60068.patch", "tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py",
