@@ -319,7 +319,7 @@ class PatchSeriesTests(unittest.TestCase):
             "qwen4_hyperconnection_upstream.py",
         )
         _, updated = self.apply_upstream_excerpt(
-            "26-pr73744.patch", "vllm/models/qwen4_exp/common/hyperconnection.py",
+            "25-qwen4-aux-hidden-state.patch", "vllm/models/qwen4_exp/common/hyperconnection.py",
             None, hunk_terms=("+def resolve_aux_hidden_state_source",),
         )
         namespace = {}

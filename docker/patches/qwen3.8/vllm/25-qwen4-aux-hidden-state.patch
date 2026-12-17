@@ -1,0 +1,389 @@
+Subject: Preserve Qwen4Exp auxiliary hidden-state selection for draft and extraction
+
+Carried by the previous #73744 integration at 22cb2807fca6b81254bf8945b12956a35b05268a.
+Apply after #72364 to retain trained-state selection, tests and documentation.
+
+diff --git a/docs/features/speculative_decoding/README.md b/docs/features/speculative_decoding/README.md
+index 3a927a29f073f9b5700aea5239bde63c2e0ddd3a..aaf1d072952d67b96e50401ac7f8f85cfedc4906 100644
+--- a/docs/features/speculative_decoding/README.md
++++ b/docs/features/speculative_decoding/README.md
+@@ -87,6 +87,19 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
+ Set `enable_adaptive_verification` to `true` in the speculative config to
+ enable [adaptive verification](adaptive_verification.md).
+ 
++## Qwen4Exp auxiliary hidden states
++
++Qwen4Exp supports DFlash (including DFlash2) and DSpark on CUDA and ROCm.
++Use `method="dflash"` for DFlash2. Set `aux_hidden_state` to the representation
++used to train the draft. `hc_mean` averages the HyperConnection streams, and
++`hc_mix` captures the mixed attention input or the final mixer output.
++The draft architecture alone cannot distinguish the two.
++
++If the draft config omits the field, supply it with `--hf-overrides`, for
++example `--hf-overrides '{"aux_hidden_state":"hc_mix"}'` for a draft trained
++on mixed inputs. Use the same setting for [training data extraction](extract_hidden_states.md#qwen4exp).
++Pipeline parallelism is unsupported for these auxiliary states.
++
+ ## Custom Speculators (Experimental)
+ 
+ You can plug in your own speculator by registering it as a speculative method
+diff --git a/docs/features/speculative_decoding/extract_hidden_states.md b/docs/features/speculative_decoding/extract_hidden_states.md
+index 20ad77445bdf9fd958c4478cabce35c42b070930..ec6bf80f871dc368f502e89cc700332d89042d7f 100644
+--- a/docs/features/speculative_decoding/extract_hidden_states.md
++++ b/docs/features/speculative_decoding/extract_hidden_states.md
+@@ -61,6 +61,26 @@ vllm serve Qwen/Qwen3-8B \
+     --kv-transfer-config '{"kv_connector": "ExampleHiddenStatesConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"shared_storage_path": "/dev/shm/hidden_states"}}'
+ ```
+ 
++## Qwen4Exp
++
++For Qwen4Exp on CUDA or ROCm, specify the [HyperConnection representation](README.md#qwen4exp-auxiliary-hidden-states)
++in `draft_model_config.hf_config` alongside the layer IDs. For example, to
++capture the mixed inputs to the first three layers, use this speculative
++configuration with the connector above.
++
++```json
++{
++    "method": "extract_hidden_states",
++    "num_speculative_tokens": 1,
++    "draft_model_config": {
++        "hf_config": {
++            "eagle_aux_hidden_state_layer_ids": [0, 1, 2],
++            "aux_hidden_state": "hc_mix"
++        }
++    }
++}
++```
++
+ ## Per-Request Options
+ 
+ Both offline and online modes support per-request options via `kv_transfer_params`:
+diff --git a/tests/models/qwen4_exp/test_config.py b/tests/models/qwen4_exp/test_config.py
+index af6eee25a41d7ba709503aacdc0d268bdc9b8075..d6997e25eb86ff68567317d9917ea15831655b9a 100644
+--- a/tests/models/qwen4_exp/test_config.py
++++ b/tests/models/qwen4_exp/test_config.py
+@@ -27,6 +27,7 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
+     QSA_RING_MAX_WIDENING,
+     qsa_ring_capacity,
+ )
++from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
+ from vllm.models.qwen4_exp.nvidia.model import (
+     Qwen4ExpForCausalLM,
+     Qwen4ExpForConditionalGeneration,
+@@ -91,6 +92,32 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+ 
+ 
++@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "unknown"])
++def test_qwen4_extraction_requires_explicit_hc_source(tmp_path, source):
++    """Extraction must use the same HC representation as the trained drafter."""
++    Qwen4ExpConfig(
++        architectures=["Qwen4ExpForConditionalGeneration"],
++        text_config=_text_config(ple_layer_ids=[]).to_dict(),
++    ).save_pretrained(tmp_path)
++    target = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
++    hf_config: dict[str, object] = {"eagle_aux_hidden_state_layer_ids": [0, 1]}
++    if source is not None:
++        hf_config["aux_hidden_state"] = source
++    spec = SpeculativeConfig(
++        target_model_config=target,
++        target_parallel_config=ParallelConfig(),
++        method="extract_hidden_states",
++        num_speculative_tokens=1,
++        draft_model_config={"hf_config": hf_config},
++    )
++
++    if source in ("hc_mean", "hc_mix"):
++        assert resolve_aux_hidden_state_source(spec) == source
++    else:
++        with pytest.raises(ValueError, match="aux_hidden_state"):
++            resolve_aux_hidden_state_source(spec)
++
++
+ def test_moe_sp_rejects_pipeline_parallel() -> None:
+     """Automatic MoE SP must validate HC topology even without --enable-hc-sp."""
+     config = SimpleNamespace(
+diff --git a/tests/v1/kv_connector/extract_hidden_states_integration/test_extraction.py b/tests/v1/kv_connector/extract_hidden_states_integration/test_extraction.py
+index 6c631ae0ffd0c2d75f40973d1ee8d3f04b3e5fc0..3378c0d8267420b6921e65c3a6ffa0230aa938ac 100644
+--- a/tests/v1/kv_connector/extract_hidden_states_integration/test_extraction.py
++++ b/tests/v1/kv_connector/extract_hidden_states_integration/test_extraction.py
+@@ -399,6 +399,81 @@ def test_extract_hidden_states_vision_language_model(
+     )
+ 
+ 
++@create_new_process_for_each_test()
++def test_extract_hidden_states_qwen4_hc_mix(tmp_path):
++    """Collect the first, intermediate and final mixer outputs for training."""
++    from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
++
++    text = Qwen4ExpTextConfig(
++        vocab_size=256,
++        hidden_size=256,
++        num_hidden_layers=2,
++        layer_types=["linear_attention", "indexed_attention"],
++        num_attention_heads=4,
++        num_key_value_heads=2,
++        head_dim=256,
++        output_gate_type="silu",
++        linear_num_key_heads=2,
++        linear_num_value_heads=4,
++        linear_key_head_dim=128,
++        linear_value_head_dim=128,
++        num_experts=4,
++        num_experts_per_tok=2,
++        moe_intermediate_size=128,
++        shared_expert_intermediate_size=128,
++        hc_count=4,
++        hc_lowrank=32,
++        ple_layer_ids=[],
++        indexer_n_heads=None,
++        rope_parameters={
++            "rope_type": "default",
++            "rope_theta": 10000000,
++            "partial_rotary_factor": 0.25,
++            "mrope_section": [11, 11, 10],
++            "mrope_interleaved": True,
++        },
++    )
++    Qwen4ExpConfig(
++        architectures=["Qwen4MoeForConditionalGeneration"],
++        text_config=text.to_dict(),
++    ).save_pretrained(tmp_path)
++    layers = [0, 1, 2]
++    llm = LLM(
++        model=str(tmp_path),
++        load_format="dummy",
++        skip_tokenizer_init=True,
++        language_model_only=True,
++        dtype="bfloat16",
++        max_model_len=256,
++        max_num_seqs=2,
++        enforce_eager=True,
++        gpu_memory_utilization=0.4,
++        seed=0,
++        speculative_config={
++            "method": "extract_hidden_states",
++            "num_speculative_tokens": 1,
++            "draft_model_config": {
++                "hf_config": {
++                    "eagle_aux_hidden_state_layer_ids": layers,
++                    "aux_hidden_state": "hc_mix",
++                }
++            },
++        },
++        kv_transfer_config={
++            "kv_connector": "ExampleHiddenStatesConnector",
++            "kv_role": "kv_producer",
++            "kv_connector_extra_config": {"shared_storage_path": str(tmp_path)},
++        },
++    )
++    ids = [2, 3, 4, 5]
++    (output,) = llm.generate(
++        [{"prompt_token_ids": ids}],
++        SamplingParams(max_tokens=1, temperature=0, detokenize=False),
++    )
++    _, states = get_and_check_output(output, (len(ids), len(layers), text.hidden_size))
++    assert torch.isfinite(states).all()
++
++
+ @create_new_process_for_each_test()
+ def test_extract_hidden_states_qwen35_hybrid_smoke(tmp_path):
+     """Smoke test for Qwen3.5 hybrid (mamba + full-attention) models.
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 5dd1d0243692fffef18f89456e2e9f3b91e400b3..e64a57e75f14e6495475773f318c9ecfb109616f 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1768,7 +1768,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+             )
+             supported_methods = {"mtp", "ngram", "ngram_gpu"}
+             if supports_aux_spec:
+-                supported_methods.update({"dflash", "dspark"})
++                supported_methods.update({"dflash", "dspark", "extract_hidden_states"})
+             if spec_config.method not in supported_methods:
+                 raise NotImplementedError(
+                     "Qwen4Exp supports only the following speculative decoding "
+diff --git a/vllm/models/common/ops/sequence_parallel.py b/vllm/models/common/ops/sequence_parallel.py
+index 363215ccc268ba514d8f417877def7b117c9627f..35811e91171f0b69c9ef033512e92e27d70c9f84 100644
+--- a/vllm/models/common/ops/sequence_parallel.py
++++ b/vllm/models/common/ops/sequence_parallel.py
+@@ -43,6 +43,20 @@ def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+     return tensor_model_parallel_all_gather(x, 0)
+ 
+ 
++def sp_all_gather_packed(
++    tensors: list[torch.Tensor], num_tokens: int
++) -> list[torch.Tensor]:
++    """All-gather token-sharded tensors in one collective.
++
++    The tensors share the token dim (0) and may differ in width (last dim).
++    """
++    if len(tensors) == 1:
++        return [sp_all_gather(tensors[0])[:num_tokens]]
++    widths = [t.shape[-1] for t in tensors]
++    packed = sp_all_gather(torch.cat(tensors, dim=-1))[:num_tokens]
++    return list(packed.split(widths, dim=-1))
++
++
+ # Below this many tokens per rank the pipelined copy-engine all-gather costs
+ # more than it hides behind the GEMM (B300 TP4, K=8192).
+ _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 1024
+diff --git a/vllm/models/qwen4_exp/amd/model.py b/vllm/models/qwen4_exp/amd/model.py
+index 0fc276ff0d5b40b05313d431dca257a5382beea9..cc8c207a3618db0aa83d93cc7bca99f27cb50520 100644
+--- a/vllm/models/qwen4_exp/amd/model.py
++++ b/vllm/models/qwen4_exp/amd/model.py
+@@ -72,6 +72,7 @@ from vllm.model_executor.models.utils import (
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
++    sp_all_gather_packed,
+     sp_reduce_scatter,
+     sp_shard,
+ )
+@@ -662,32 +663,14 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
+         if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+             aux_hidden_states.append(sample_hidden_states)
+         if self.use_hc_sequence_parallel:
+-            hidden_size = self.config.hidden_size
+-            if self._mtp_hidden_buffer is not None or aux_hidden_states:
+-                # Gather LM-head, MTP, and aux states together in one collective.
+-                to_gather = [sample_hidden_states]
+-                split_sizes = [hidden_size]
+-                if self._mtp_hidden_buffer is not None:
+-                    to_gather.append(multi_hidden)
+-                    split_sizes.append(self.config.hc_count * hidden_size)
+-                if aux_hidden_states:
+-                    to_gather.extend(aux_hidden_states)
+-                    split_sizes.extend([hidden_size] * len(aux_hidden_states))
+-                packed_hidden_states = sp_all_gather(torch.cat(to_gather, dim=-1))[
+-                    :full_num_tokens
+-                ]
+-                parts = list(packed_hidden_states.split(split_sizes, dim=-1))
+-                sample_hidden_states = parts[0].contiguous()
+-                part_idx = 1
+-                if self._mtp_hidden_buffer is not None:
+-                    multi_hidden = parts[part_idx]
+-                    part_idx += 1
+-                if aux_hidden_states:
+-                    aux_hidden_states = parts[part_idx:]
+-            else:
+-                sample_hidden_states = sp_all_gather(sample_hidden_states)[
+-                    :full_num_tokens
+-                ]
++            mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
++            gathered = sp_all_gather_packed(
++                [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
++            )
++            sample_hidden_states = gathered[0].contiguous()
++            if mtp:
++                multi_hidden = gathered[1]
++            aux_hidden_states = gathered[1 + len(mtp) :]
+         if self._mtp_hidden_buffer is not None:
+             # Capture the pre-final-mixer multi-stream hidden state
+             # [T, hc_count*H] for the MTP drafter (zero extra compute:
+diff --git a/vllm/models/qwen4_exp/common/hyperconnection.py b/vllm/models/qwen4_exp/common/hyperconnection.py
+index a81ed89453f30737f7464363d3ec56b3ad15edf0..f87562a99ce2f6fbc12bbdd103dc1db76a71df1f 100644
+--- a/vllm/models/qwen4_exp/common/hyperconnection.py
++++ b/vllm/models/qwen4_exp/common/hyperconnection.py
+@@ -35,7 +35,7 @@ import torch
+ import torch.nn.functional as F
+ from torch import nn
+ 
+-from vllm.config import VllmConfig
++from vllm.config import SpeculativeConfig, VllmConfig
+ 
+ 
+ def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
+@@ -255,27 +255,23 @@ class GatedResidual(HyperConnectionBase):
+ _AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix")
+ 
+ 
+-def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
+-    """Validate and return the Qwen4Exp aux hidden-state tap ('hc_mean' or 'hc_mix')."""
+-    if getattr(spec_config, "method", None) not in ("dflash", "dspark"):
++def resolve_aux_hidden_state_source(spec_config: SpeculativeConfig | None) -> str:
++    """Use the same HC representation for draft training and inference."""
++    if spec_config is None or not spec_config.uses_aux_hidden_states:
+         return "hc_mean"
+-    draft_model_config = getattr(spec_config, "draft_model_config", None)
+-    draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
+-    aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+-    if aux_source is None or aux_source == "":
+-        raise ValueError(
+-            "Qwen4Exp speculative decoding with DFlash/DSpark requires the "
+-            "draft config to set `aux_hidden_state` ('hc_mean' or 'hc_mix'). "
+-            "For checkpoints that omit this field, pass "
+-            '`--hf-overrides \'{"aux_hidden_state": "hc_mean"}\'` or '
+-            '`--hf-overrides \'{"aux_hidden_state": "hc_mix"}\'`.'
+-        )
++    draft = spec_config.draft_model_config.hf_config
++    aux_source = getattr(draft, "aux_hidden_state", None)
+     if aux_source not in _AUX_HIDDEN_STATE_SOURCES:
++        setting = (
++            "draft_model_config.hf_config"
++            if spec_config.method == "extract_hidden_states"
++            else "the draft config or --hf-overrides"
++        )
+         raise ValueError(
+-            f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
+-            "Expected 'hc_mean' or 'hc_mix'."
++            f"Qwen4Exp {spec_config.method} requires aux_hidden_state in {setting}. "
++            f"Expected one of {_AUX_HIDDEN_STATE_SOURCES}, got {aux_source!r}."
+         )
+-    return str(aux_source)
++    return aux_source
+ 
+ 
+ __all__ = [
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 22fb234ed13832c4ca2d9111f85d74a5887dd66e..0d9c4320ad35187afa892905945568982a815e17 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -76,6 +76,7 @@ from vllm.model_executor.models.utils import (
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
++    sp_all_gather_packed,
+     sp_padding_mask,
+     sp_reduce_scatter,
+     sp_shard,
+@@ -774,32 +775,14 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
+         if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+             aux_hidden_states.append(sample_hidden_states)
+         if self.use_hc_sequence_parallel:
+-            hidden_size = self.config.hidden_size
+-            if self._mtp_hidden_buffer is not None or aux_hidden_states:
+-                # Gather LM-head, MTP, and aux states together in one collective.
+-                to_gather = [sample_hidden_states]
+-                split_sizes = [hidden_size]
+-                if self._mtp_hidden_buffer is not None:
+-                    to_gather.append(multi_hidden)
+-                    split_sizes.append(self.config.hc_count * hidden_size)
+-                if aux_hidden_states:
+-                    to_gather.extend(aux_hidden_states)
+-                    split_sizes.extend([hidden_size] * len(aux_hidden_states))
+-                packed_hidden_states = sp_all_gather(torch.cat(to_gather, dim=-1))[
+-                    :full_num_tokens
+-                ]
+-                parts = list(packed_hidden_states.split(split_sizes, dim=-1))
+-                sample_hidden_states = parts[0].contiguous()
+-                part_idx = 1
+-                if self._mtp_hidden_buffer is not None:
+-                    multi_hidden = parts[part_idx]
+-                    part_idx += 1
+-                if aux_hidden_states:
+-                    aux_hidden_states = parts[part_idx:]
+-            else:
+-                sample_hidden_states = sp_all_gather(sample_hidden_states)[
+-                    :full_num_tokens
+-                ]
++            mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
++            gathered = sp_all_gather_packed(
++                [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
++            )
++            sample_hidden_states = gathered[0].contiguous()
++            if mtp:
++                multi_hidden = gathered[1]
++            aux_hidden_states = gathered[1 + len(mtp) :]
+         if self._mtp_hidden_buffer is not None:
+             # Capture the pre-final-mixer multi-stream hidden state
+             # [T, hc_count*H] for the MTP drafter (zero extra compute:

@@ -116,6 +116,12 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+The regular FlashInfer series applies to
+`75e3017d5bb042077e4bf4f2503d5fb52df52a1e`. At head
+`14479702377cdc70ffa9b129bd990272b19c6e09`, #73744 carries only the
+allocator change. `25-qwen4-aux-hidden-state.patch` retains the previous
+integration’s trained-state selection, extraction support, tests and docs.
+
 The complete series through patch 27 applies to vLLM
 `254f5daec0b76f223d4e2af103099841103c4380`. Patch 27 keeps the expert
 offload documentation from patch 24 alongside the Mistral Large 4 notes.
