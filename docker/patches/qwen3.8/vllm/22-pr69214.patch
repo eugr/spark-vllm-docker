@@ -1,16 +1,16 @@
 Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
-Upstream-Commit: b5d69c85348dc273579da3d71302077375315d24
+Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: 254f5daec0b76f223d4e2af103099841103c4380
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..66a68f95748e306056fffd3023e700b248e62baa 100644
+index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051aa59c7db2 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -259,6 +259,36 @@ steps:
+@@ -259,6 +259,34 @@ steps:
        - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
        - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
  
@@ -31,7 +31,6 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..66a68f95748e306056fffd3023e700b2
 +  - vllm/v1/worker/gpu/cudagraph_utils.py
 +  - vllm/v1/worker/gpu/model_states/interface.py
 +  - vllm/v1/attention/backends/gdn_attn.py
-+  working_dir: "/vllm-workspace/"
 +  commands:
 +    - pytest -v -s tests/models/test_dory2.py -m "not slow_test"
 +
@@ -40,14 +39,13 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..66a68f95748e306056fffd3023e700b2
 +  optional: true
 +  timeout_in_minutes: 60
 +  device: h100
-+  working_dir: "/vllm-workspace/"
 +  commands:
 +    - pytest -v -s tests/models/test_dory2.py
 +
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -796,6 +826,8 @@ steps:
+@@ -796,6 +824,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
@@ -56,20 +54,22 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..66a68f95748e306056fffd3023e700b2
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -841,6 +873,8 @@ steps:
+@@ -841,6 +871,10 @@ steps:
        tests/models/test_dspark_mla.py
        tests/models/transformers/test_layer_registry.py
        tests/models/test_dory.py
 +      tests/models/test_dory2.py::test_loop_table_reload_preserves_captured_storage
++      tests/models/test_dory2.py::test_gdp_loop_caches_share_layout_and_checkpoint_alignment
++      tests/models/test_dory2.py::test_fold_loop_conditioning_matches_conditioned_sublayer
 +      tests/transformers_utils/test_dory2_config.py
        tests/models/test_alice_ai.py
        tests/models/test_alice_ai_config.py
        tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index c37077abe26a86cd4d7a8678b866913e178d6be5..b9a457dfbcfa42dd7c43d498faf08b1bf114e587 100644
+index d724f8bcf948398b38af1f7a01faa176e1c0bfed..226e4113f0f007572ea945f55a9a64bef05dbd3a 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
-@@ -402,6 +402,7 @@ th {
+@@ -403,6 +403,7 @@ th {
  | `DeepseekV4ForCausalLM` | DeepSeek-V4 | `deepseek-ai/DeepSeek-V4-Flash`, `deepseek-ai/DeepSeek-V4-Pro`, etc. | | ✅︎ |
  | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
@@ -409,7 +409,7 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index 8699b0465d557f0c1fb86c93526d8106c8e74015..4f181d0beed34168ce3c69716ff997f192ec0593 100644
+index 50921862badc4fc6486c6198b0f004981f365893..dab4934945156c429fa2a2c5fae2d59efa952caa 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
 @@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
@@ -434,22 +434,29 @@ index 8699b0465d557f0c1fb86c93526d8106c8e74015..4f181d0beed34168ce3c69716ff997f1
          use_original_num_layers=True,
 diff --git a/tests/models/test_dory2.py b/tests/models/test_dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a43b45210
+index 0000000000000000000000000000000000000000..3ff5e83adb5726362eda70300f6eda2d1baa42c9
 --- /dev/null
 +++ b/tests/models/test_dory2.py
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,679 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +
 +import pytest
 +import torch
++import torch.nn.functional as F
 +
-+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
++from tests.single_rank_group import SingleRankGroup, override_parallel_groups
++from vllm.config import DeviceConfig, ModelConfig, VllmConfig, set_current_vllm_config
 +from vllm.exceptions import VLLMValidationError
++from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
++from vllm.model_executor.layers.mamba.gdn.gated_delta_product import (
++    GatedDeltaProductAttention,
++)
 +from vllm.model_executor.models.dory2 import (
 +    Dory2LoopConditioning,
 +    Dory2LoopSeam,
++    fold_loop_conditioning,
 +)
 +from vllm.transformers_utils.configs.dory2 import (
 +    Dory2Config,
@@ -471,7 +478,7 @@ index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a
 +        )
 +    steps = [0, 1, 0, 1, 2]
 +    conds = [torch.randn(4) for _ in steps]
-+    if seam:
++    if isinstance(module, Dory2LoopSeam):
 +        module.update(conds, steps)
 +    else:
 +        module.update(conds)
@@ -480,7 +487,7 @@ index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a
 +    pointer = captured_table.data_ptr()
 +    head = module.entry_beta if seam else module.beta_head
 +    head.bias.add_(1)
-+    if seam:
++    if isinstance(module, Dory2LoopSeam):
 +        module.update(conds, steps)
 +    else:
 +        module.update(conds)
@@ -488,6 +495,119 @@ index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a
 +    torch.testing.assert_close(captured_table, module.table)
 +    torch.testing.assert_close(captured_table[:, 8:16], before[:, 8:16] + 1)
 +    assert "table" not in module.state_dict()
++
++
++@override_parallel_groups(SingleRankGroup())
++def test_gdp_loop_caches_share_layout_and_checkpoint_alignment(tmp_path):
++    config = Dory2Config(
++        architectures=["Dory2ForCausalLM"],
++        hidden_size=128,
++        linear_num_value_heads=4,
++        linear_num_key_heads=2,
++    )
++    config.save_pretrained(tmp_path)
++    vllm_config = VllmConfig(
++        model_config=ModelConfig(
++            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
++        ),
++        device_config=DeviceConfig(device="cpu"),
++    )
++    vllm_config.cache_config.mamba_block_size = 128
++    with set_current_vllm_config(vllm_config):
++        layer = GatedDeltaProductAttention(
++            config,
++            vllm_config,
++            cache_prefixes=["model.layers.0.mixer", "model.layers.0.loop1"],
++        )
++    caches = list(vllm_config.compilation_config.static_forward_context.values())
++    assert len(caches) == 2
++    assert get_kv_cache_checkpoint_alignment(vllm_config) == 128
++    spec = layer.get_kv_cache_spec(vllm_config)
++    for cache in caches:
++        assert cache.get_cache_checkpoint_alignment() == 64
++        assert cache.get_kv_cache_spec(vllm_config) == spec
++        assert cache.get_state_shape() == ((3, 896), (4, 32, 64))
++
++
++@pytest.mark.parametrize("rank", [0, 4])
++def test_fold_loop_conditioning_matches_conditioned_sublayer(rank):
++    """Fold scale, shift, adapter and gate without a vLLM engine or device setup."""
++    generator = torch.Generator().manual_seed(0)
++
++    def rand(*shape):
++        return torch.randn(*shape, generator=generator, dtype=torch.float64)
++
++    hidden, inner = 8, 12
++    w_in, w_out, x = rand(inner, hidden), rand(hidden, inner), rand(3, hidden)
++    up, down = (rand(hidden, rank), rand(rank, hidden)) if rank else (None, None)
++    for _ in range(5):
++        scale, shift, gate, adapter_gate = (
++            rand(hidden),
++            rand(hidden),
++            rand(hidden),
++            rand(rank),
++        )
++        conditioned = scale * x + shift
++        if rank:
++            conditioned = conditioned + F.linear(
++                adapter_gate * F.linear(conditioned, down), up
++            )
++        expected = gate * F.linear(F.relu(F.linear(conditioned, w_in)).square(), w_out)
++        folded_in, bias, folded_out = fold_loop_conditioning(
++            w_in, w_out, scale, shift, gate, adapter_gate if rank else None, up, down
++        )
++        actual = F.linear(F.relu(F.linear(x, folded_in, bias)).square(), folded_out)
++        torch.testing.assert_close(actual, expected)
++
++
++@torch.no_grad()
++def test_fold_reads_packed_and_split_matrices():
++    """Recover mixed projection rows through real kernels, including tile padding."""
++    from vllm.model_executor.models.dory2 import (
++        SplitProjection,
++        dense_weight,
++        install_packed_linear,
++    )
++
++    split = SplitProjection(("q", "k", "v"), (7, 13, 5), 128).to(
++        device="cuda", dtype=torch.bfloat16
++    )
++    expected = []
++    for part, fmt in zip(split.parts.values(), ("NVFP4", "MXFP8", "BF16")):
++        n, k = part.weight.shape
++        if fmt == "BF16":
++            part.weight.fill_(0.25)
++            expected.append(part.weight)
++            continue
++        install_packed_linear(part, fmt)
++        codes = torch.arange(n * k, device="cuda").reshape(n, k)
++        if fmt == "NVFP4":
++            codes = codes.remainder(16)
++            part.weight.copy_(codes[:, ::2] | (codes[:, 1::2] << 4))
++            values = torch.tensor(
++                [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
++                device="cuda",
++            )[codes]
++            scales = (
++                torch.arange(n, device="cuda")[:, None] + torch.arange(8, device="cuda")
++            ).remainder(4).float() + 1
++            part.weight_scale.copy_(scales)
++            part.weight_scale_2.fill_(0.5)
++            expected.append(
++                (values * scales.repeat_interleave(16, -1) * 0.5).bfloat16()
++            )
++        else:
++            values = codes.remainder(7).float()
++            part.weight.copy_(values)
++            scales = torch.arange(125, 129, device="cuda").expand(n, -1)
++            part.weight_scale.copy_(scales)
++            expected.append(
++                (
++                    values * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
++                ).bfloat16()
++            )
++        part.quant_method.process_weights_after_loading(part)
++    torch.testing.assert_close(dense_weight(split), torch.cat(expected), rtol=0, atol=0)
 +
 +
 +def _cache_layout(model):
@@ -552,6 +672,160 @@ index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a
 +            )
 +        attention_caches = 2 if cache_mode == "per_loop" else 1
 +        assert runner.apply_model(_cache_layout) == [(attention_caches, 2)]
++
++
++def _set_test_weights(model):
++    """Give a dummy-loaded model non-trivial weights, the same for every engine."""
++    generator = torch.Generator().manual_seed(0)
++    with torch.no_grad():
++        for name, param in model.named_parameters():
++            if param.ndim >= 2:
++                value = torch.randn(param.shape, generator=generator)
++                param.copy_(value * 0.5 / param.shape[-1] ** 0.5)
++            elif "norm" in name:
++                param.fill_(1.0)
++        model.process_weights_after_loading()
++
++
++def _folded_matrix_error(model):
++    """Largest relative error of a folded projection against the conditioned one
++    (0.0 when the loop conditioning is not folded)."""
++    worst = 0.0
++    stages = model.model.stages
++    with torch.no_grad():
++        for stage in (*stages.loops, stages.output_block):
++            for layer, folded in zip(stage.layers, stage.folded or ()):
++                assert getattr(layer.mixer, "stash", None) is None
++                w_in, w_out = layer.fold_weights()
++                x = torch.randn(4, w_in.shape[1], device=w_in.device, dtype=w_in.dtype)
++                y = torch.randn(4, w_out.shape[1], device=w_in.device, dtype=w_in.dtype)
++                rows = torch.full((4,), folded.row, device=w_in.device)
++                conditioned, gate = layer.loop_conditioning(x, rows)
++                folded_in = F.linear(x, folded.w_in, folded.b_in)
++                pairs = [
++                    (F.linear(conditioned, w_in), folded_in),
++                    (gate * F.linear(y, w_out), F.linear(y, folded.w_out)),
++                ]
++                for expected, actual in pairs:
++                    error = (actual.float() - expected.float()).norm()
++                    worst = max(worst, (error / expected.float().norm()).item())
++    return worst
++
++
++@pytest.mark.usefixtures("enable_pickle")
++@pytest.mark.parametrize(
++    "precision,enforce_eager,cache_mode",
++    [
++        ("BF16", True, "per_loop"),
++        ("BF16", False, "per_loop"),
++        ("BF16", True, "last_loop"),
++        ("BF16", False, "last_loop"),
++        ("NVFP4", True, "per_loop"),
++        ("NVFP4", False, "last_loop"),
++        pytest.param("NVFP4", False, "per_loop", marks=pytest.mark.slow_test),
++        pytest.param("NVFP4", True, "last_loop", marks=pytest.mark.slow_test),
++    ],
++)
++def test_folded_loop_conditioning_matches_conditioned_model(
++    vllm_runner, tmp_path, precision, cache_mode, enforce_eager
++):
++    """Compare folded inference with conditioning, including the packed loader."""
++    from tests.models.utils import check_logprobs_close
++    from vllm import SamplingParams
++    from vllm.inputs import PromptType
++
++    packed = precision == "NVFP4"
++    prompts: list[PromptType]
++    if packed:
++        model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"
++        prompts = ["The capital of France is", "Compute 12 + 30. The answer is"]
++    else:
++        Dory2Config(
++            architectures=["Dory2ForCausalLM"],
++            vocab_size=64,
++            hidden_size=128,
++            intermediate_size=256,
++            num_hidden_layers=8,
++            layer_types=[
++                "linear_attention",
++                "mlp",
++                "linear_attention",
++                "full_attention",
++                "mlp",
++                "mlp",
++                "full_attention",
++                "linear_attention",
++            ],
++            n_input_layers=2,
++            n_recurrent_layers=3,
++            n_output_layers=3,
++            n_recurrent_loops=3,
++            num_attention_heads=2,
++            num_key_value_heads=1,
++            head_dim=64,
++            linear_num_value_heads=4,
++            linear_num_key_heads=2,
++            linear_key_head_dim=64,
++            linear_value_head_dim=32,
++            loop_conditioning_hidden_size=8,
++            loop_adapter_rank=8,
++        ).save_pretrained(tmp_path)
++        model = str(tmp_path)
++        prompts = [{"prompt_token_ids": [1, 2, 3]}, {"prompt_token_ids": [4, 5]}]
++    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
++    results = []
++    for fold in (False, True):
++        with vllm_runner(
++            model,
++            load_format="auto" if packed else "dummy",
++            skip_tokenizer_init=not packed,
++            dtype="bfloat16",
++            enforce_eager=enforce_eager,
++            max_model_len=64,
++            max_num_seqs=2,
++            kv_cache_memory_bytes=1 << 30,
++            enable_prefix_caching=False,
++            hf_overrides={
++                "recurrent_kv_cache_mode": cache_mode,
++                "fold_loop_conditioning": fold,
++            },
++        ) as runner:
++            if not packed:
++                runner.apply_model(_set_test_weights)
++            errors = runner.apply_model(_folded_matrix_error)
++            # A folded matrix is rounded to bfloat16 once, so it differs slightly
++            # from the conditioned projection; an unfolded engine has none.
++            assert all(0 <= e < 0.05 for e in errors) if fold else errors == [0.0]
++            outputs = runner.llm.generate(prompts, params)
++            for output in outputs:
++                completion = output.outputs[0]
++                assert len(completion.token_ids) == 8
++                assert all(
++                    torch.isfinite(torch.tensor(step[token].logprob))
++                    for token, step in zip(completion.token_ids, completion.logprobs)
++                )
++            results.append(
++                [
++                    (
++                        list(o.outputs[0].token_ids),
++                        o.outputs[0].text,
++                        o.outputs[0].logprobs,
++                    )
++                    for o in outputs
++                ]
++            )
++            if fold:
++                with pytest.raises(VLLMValidationError, match="num_loops"):
++                    runner.llm.generate(
++                        prompts[:1],
++                        SamplingParams(max_tokens=1, extra_args={"num_loops": 1}),
++                    )
++    check_logprobs_close(
++        outputs_0_lst=results[0],
++        outputs_1_lst=results[1],
++        name_0="conditioned",
++        name_1="folded",
++    )
 +
 +
 +@pytest.mark.parametrize(
@@ -808,12 +1082,47 @@ index 0000000000000000000000000000000000000000..88041b6d3fe8f39413a6187503bb864a
 +    )
 +    with set_current_vllm_config(config), pytest.raises(ValueError, match=match):
 +        Dory2ForCausalLM(vllm_config=config)
++
++
++def test_folded_model_rejects_tensor_parallelism(dist_init, tmp_path):
++    from vllm.config import ModelConfig, ParallelConfig
++    from vllm.model_executor.models.dory2 import (
++        Dory2ForCausalLM,
++    )
++
++    Dory2Config(
++        architectures=["Dory2ForCausalLM"],
++        vocab_size=64,
++        hidden_size=128,
++        intermediate_size=256,
++        num_hidden_layers=1,
++        layer_types=["mlp"],
++        n_input_layers=0,
++        n_recurrent_layers=1,
++        n_output_layers=0,
++        n_recurrent_loops=1,
++        loop_conditioning_hidden_size=8,
++        loop_adapter_rank=0,
++        fold_loop_conditioning=True,
++    ).save_pretrained(tmp_path)
++    config = VllmConfig(
++        model_config=ModelConfig(
++            model=str(tmp_path),
++            skip_tokenizer_init=True,
++            dtype="bfloat16",
++            max_model_len=64,
++            enforce_eager=True,
++        ),
++        parallel_config=ParallelConfig(tensor_parallel_size=2),
++    )
++    with set_current_vllm_config(config), pytest.raises(ValueError, match="TP=1"):
++        Dory2ForCausalLM(vllm_config=config)
 diff --git a/tests/transformers_utils/test_dory2_config.py b/tests/transformers_utils/test_dory2_config.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..21e9280e0d73f4d11648f79190932657bc044ad9
+index 0000000000000000000000000000000000000000..bf19f741b13aeb327d9d9087fff015a900b17c43
 --- /dev/null
 +++ b/tests/transformers_utils/test_dory2_config.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,138 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -934,6 +1243,61 @@ index 0000000000000000000000000000000000000000..21e9280e0d73f4d11648f79190932657
 +    config = Dory2Config(per_tensor_quantization=marker)
 +    config.save_pretrained(tmp_path)
 +    assert Dory2Config.from_pretrained(tmp_path).per_tensor_quantization == marker
++
++
++def test_fold_loop_conditioning_serves_one_loop_count():
++    config = Dory2Config(n_recurrent_loops=4, fold_loop_conditioning=True)
++    assert config.request_cache_salt(None, "caller") == "caller"
++    assert config.request_cache_salt({"num_loops": 4}, "caller") == "caller"
++    for count in (1, 2, 3):
++        with pytest.raises(VLLMValidationError, match="num_loops"):
++            config.request_cache_salt({"num_loops": count}, "caller")
++
++
++def test_fold_loop_conditioning_roundtrip_and_packed_weights(tmp_path):
++    assert Dory2Config().fold_loop_conditioning is False
++    Dory2Config(fold_loop_conditioning=True).save_pretrained(tmp_path)
++    assert Dory2Config.from_pretrained(tmp_path).fold_loop_conditioning is True
++    # Packed matrices are decoded before the fold, so the two options combine.
++    marker = {"version": 1, "allocation": "quantization_allocation.json"}
++    Dory2Config(fold_loop_conditioning=True, per_tensor_quantization=marker).validate()
+diff --git a/tests/v1/core/test_aux_objects.py b/tests/v1/core/test_aux_objects.py
+index 3f18183e0b5c0148d1ef8797be0c1d8f4945249c..c95c4b5290cdb37ca04946e060800b8560e58fbc 100644
+--- a/tests/v1/core/test_aux_objects.py
++++ b/tests/v1/core/test_aux_objects.py
+@@ -13,11 +13,12 @@ import pytest
+ import regex as re
+ import torch
+ from safetensors.numpy import save
++from transformers import OPTConfig
+ 
+ from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
+ from tests.v1.core.test_async_scheduler import PipelinedEngine
+ from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
+-from vllm.config import AuxOutputConfig
++from vllm.config import AuxOutputConfig, ModelConfig
+ from vllm.distributed.aux_output_connector import worker as aux_worker
+ from vllm.distributed.aux_output_connector.connector import (
+     AuxOutputConnectorMetadata,
+@@ -782,13 +783,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
+     ],
+ )
+ def test_engine_core_checks_and_salts_object_requests(
+-    key_prefix, enabled, cache_salt, stop, resumable, error
++    tmp_path, key_prefix, enabled, cache_salt, stop, resumable, error
+ ):
+     # The engine core folds the salt of every request on an objects engine,
+     # including one whose frontend hashed the prompt with the client's salt.
+     init_none_hash(sha256)
+     core = object.__new__(EngineCore)
++    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+     core.vllm_config = SimpleNamespace(
++        model_config=ModelConfig(
++            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
++        ),
+         aux_output_config=AuxOutputConfig(
+             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
+         ),
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
 index b22207833997487ef84e523135fd6968d1ac3737..97016884016806425c69758f6011606bd3820a68 100644
 --- a/vllm/config/compilation.py
@@ -948,10 +1312,10 @@ index b22207833997487ef84e523135fd6968d1ac3737..97016884016806425c69758f6011606b
          "vllm::gdn_attention_core_xpu",
 diff --git a/vllm/model_executor/layers/mamba/gdn/gated_delta_product.py b/vllm/model_executor/layers/mamba/gdn/gated_delta_product.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0df90c823
+index 0000000000000000000000000000000000000000..18e0cde8461f5a3b9ab6ce49878c39eb0b46157e
 --- /dev/null
 +++ b/vllm/model_executor/layers/mamba/gdn/gated_delta_product.py
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,820 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -987,11 +1351,7 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    MergedColumnParallelLinear,
 +    RowParallelLinear,
 +)
-+from vllm.model_executor.layers.mamba.abstract import (
-+    MambaBase,
-+    get_mamba_prefill_checkpoint_alignment,
-+    get_mamba_prefill_checkpoint_grid,
-+)
++from vllm.model_executor.layers.mamba.abstract import MambaBase
 +from vllm.model_executor.layers.mamba.checkpoint import (
 +    MambaPrefillCheckpointExporter,
 +)
@@ -1034,6 +1394,7 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +)
 +from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 +from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
++from vllm.v1.kv_cache_interface import MambaSpec
 +
 +logger = init_logger(__name__)
 +
@@ -1096,6 +1457,8 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    it, and runs the owning layer's core on that state. Holds no weights.
 +    """
 +
++    requires_grid_checkpoint_alignment = True
++
 +    def __init__(self, owner: "GatedDeltaProductAttention", prefix: str) -> None:
 +        super().__init__()
 +        object.__setattr__(self, "_owner_ref", weakref.ref(owner))
@@ -1122,11 +1485,8 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
 +        return self.owner.get_state_shape()
 +
-+    def get_prefill_checkpoint_alignment(self) -> int | None:
-+        return self.owner.get_prefill_checkpoint_alignment()
-+
-+    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-+        return self.owner.get_kv_cache_checkpoint_alignment(vllm_config)
++    def get_cache_checkpoint_alignment(self) -> int | None:
++        return self.owner.get_cache_checkpoint_alignment()
 +
 +    def _forward_core(self, **kwargs) -> None:
 +        self.owner._forward_core_on(self, **kwargs)
@@ -1143,6 +1503,8 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    (grouped by key group) and the output projection.
 +
 +    """
++
++    requires_grid_checkpoint_alignment = True
 +
 +    def __init__(
 +        self,
@@ -1231,8 +1593,11 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +        if self.prefix in compilation_config.static_forward_context:
 +            raise ValueError(f"Duplicate layer name: {self.prefix}")
 +        compilation_config.static_forward_context[self.prefix] = self
-+        self.extra_caches = nn.ModuleList(
-+            [GatedDeltaProductCache(self, p) for p in self.cache_prefixes[1:]]
++        self.add_module(
++            "extra_caches",
++            nn.ModuleList(
++                [GatedDeltaProductCache(self, p) for p in self.cache_prefixes[1:]]
++            ),
 +        )
 +        self.fast_prefill = gdp_chunk_prefill_supported(
 +            m, self.head_k_dim, self.head_v_dim
@@ -1245,16 +1610,12 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +            state_len=self.conv_kernel_size - 1
 +        )
 +
-+    def get_prefill_checkpoint_alignment(self) -> int | None:
++    def get_cache_checkpoint_alignment(self) -> int | None:
 +        return self._checkpoint_alignment
 +
-+    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-+        if (
-+            self._checkpoint_alignment is None
-+            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-+        ):
-+            return None
-+        return get_mamba_prefill_checkpoint_grid(vllm_config)
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
++        # GDP's repeated K/V projections do not have GDN's Q|K|V layout.
++        return MambaBase.get_kv_cache_spec(self, vllm_config)
 +
 +    def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
 +        return MambaStateShapeCalculator.gated_delta_product_state_shape(
@@ -1290,9 +1651,18 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +        self, hidden_states: torch.Tensor, cache_index: int = 0
 +    ) -> torch.Tensor:
 +        """Run the layer on its recurrent state `cache_index`."""
-+        num_tokens = hidden_states.shape[0]
-+        m = self.num_householder
 +        projected, _ = self.in_proj(hidden_states)
++        output, _ = self.out_proj(self.forward_projected(projected, cache_index))
++        return output
++
++    def forward_projected(
++        self, projected: torch.Tensor, cache_index: int = 0
++    ) -> torch.Tensor:
++        """Run the layer between its projections on its recurrent state
++        `cache_index`: from the input projection's output to the output
++        projection's input."""
++        num_tokens = projected.shape[0]
++        m = self.num_householder
 +        conv_end = (
 +            self.local_value_dim
 +            + m * self.local_value_dim
@@ -1306,8 +1676,8 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +            num_tokens,
 +            self.local_v_heads,
 +            self.head_v_dim,
-+            dtype=hidden_states.dtype,
-+            device=hidden_states.device,
++            dtype=projected.dtype,
++            device=projected.device,
 +        )
 +        torch.ops.vllm.gated_delta_product_core(
 +            mixed_qkv,
@@ -1316,9 +1686,7 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +            core_attn_out,
 +            _encode_layer_name(self.cache_prefixes[cache_index]),
 +        )
-+        normed = self.norm(core_attn_out.view(num_tokens, self.local_value_dim), z)
-+        output, _ = self.out_proj(normed)
-+        return output
++        return self.norm(core_attn_out.view(num_tokens, self.local_value_dim), z)
 +
 +    # ------------------------------------------------------------------ core
 +
@@ -1769,10 +2137,10 @@ index 0000000000000000000000000000000000000000..ba22b684811c045d4fe6392c5d57f3e0
 +    mutates_args=["core_attn_out"],
 +)
 diff --git a/vllm/model_executor/layers/mamba/mamba_utils.py b/vllm/model_executor/layers/mamba/mamba_utils.py
-index a8046f09d27d757378f3b44118474c3e366bf992..00f7958c4a0530aa120dd16d748044d88f8c3546 100644
+index b745a87d132dd7a2f5eec82134087abaac2c041c..6b3e818e9e684d07e5b6cab7258ebd7ff1044426 100644
 --- a/vllm/model_executor/layers/mamba/mamba_utils.py
 +++ b/vllm/model_executor/layers/mamba/mamba_utils.py
-@@ -305,6 +305,34 @@ class MambaStateShapeCalculator:
+@@ -328,6 +328,34 @@ class MambaStateShapeCalculator:
              (2,),
          )
  
@@ -3128,10 +3496,10 @@ index 0000000000000000000000000000000000000000..7034790b537486b62f6466151c79856f
 +    return out
 diff --git a/vllm/model_executor/models/dory2.py b/vllm/model_executor/models/dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f949e464f
+index 0000000000000000000000000000000000000000..6de5dfabdcca3c6fe9d176c0a469976acda6db3c
 --- /dev/null
 +++ b/vllm/model_executor/models/dory2.py
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,1075 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -3174,6 +3542,7 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +    VocabParallelEmbedding,
 +)
 +from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.models.nemotron_h.common.model import NemotronHMLP
 +from vllm.sequence import IntermediateTensors
 +from vllm.transformers_utils.configs.dory2 import (
 +    Dory2Config,
@@ -3185,7 +3554,6 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +from vllm.v1.worker.gpu.states import RequestState
 +
 +from .interfaces import HasInnerState, IsHybrid
-+from .nemotron_h import NemotronHMLP
 +from .utils import extract_layer_index, maybe_prefix
 +
 +if TYPE_CHECKING:
@@ -3433,7 +3801,11 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +        )
 +        self.per_loop_kv = config.recurrent_kv_cache_mode == "per_loop"
 +        stash = None
-+        if not self.per_loop_kv and len(cache_prefixes) > 1:
++        if (
++            not config.fold_loop_conditioning
++            and not self.per_loop_kv
++            and len(cache_prefixes) > 1
++        ):
 +            stash = torch.zeros(
 +                vllm_config.scheduler_config.max_num_batched_tokens,
 +                2 * self.kv_size,
@@ -3455,16 +3827,24 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +            ]
 +        )
 +
-+    def forward(self, hidden_states, loop_idx=0, active=None):
-+        qkv, _ = self.qkv_proj(hidden_states)
++    def forward(self, hidden_states, loop_idx=0, active=None, folded=None):
++        if folded is None:
++            qkv, _ = self.qkv_proj(hidden_states)
++        else:
++            qkv = F.linear(hidden_states, folded.w_in, folded.b_in)
 +        q, kv = qkv.split([self.q_size, 2 * self.kv_size], dim=-1)
-+        if self.stash is not None:
++        # Folded conditioning: every token runs every loop, so nothing is stashed.
++        if self.stash is not None and folded is None:
++            assert active is not None
 +            stash = self.stash[: kv.shape[0]]
 +            kv = torch.where(active.unsqueeze(-1), kv, stash)
 +            stash.copy_(kv)
 +        k, v = kv.split(self.kv_size, dim=-1)
 +        # Each loop overwrites this step's KV; earlier steps retain last-loop KV.
-+        output, _ = self.o_proj(self.attn[loop_idx if self.per_loop_kv else 0](q, k, v))
++        attended = self.attn[loop_idx if self.per_loop_kv else 0](q, k, v)
++        if folded is not None:
++            return F.linear(attended, folded.w_out)
++        output, _ = self.o_proj(attended)
 +        return output
 +
 +
@@ -3622,6 +4002,85 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +        return state + beta * (new_state - state)
 +
 +
++def dense_weight(module: nn.Module) -> torch.Tensor:
++    """Dense `[out, in]` matrix of a linear module, as its kernel computes it.
++
++    A packed matrix (`per_tensor_quantization`) is decoded by sending an identity
++    matrix through its own kernel. A projection that the loader split into
++    separately packed parts is the row-wise concatenation of its parts."""
++    if isinstance(module, SplitProjection):
++        parts = [dense_weight(part) for part in module.parts.values()]
++        return torch.cat(parts, dim=0)
++    quant_method = getattr(module, "quant_method", None)
++    if isinstance(quant_method, Dory2PackedMethod):
++        _, k = quant_method.shape
++        eye = torch.eye(k, dtype=torch.bfloat16, device=module.weight.device)
++        return quant_method.apply(module, eye, None).t().contiguous()
++    return module.weight
++
++
++def fold_loop_conditioning(
++    w_in: torch.Tensor,
++    w_out: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++    gate: torch.Tensor,
++    adapter_gate: torch.Tensor | None = None,
++    up: torch.Tensor | None = None,
++    down: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fold one loop's conditioning of a sublayer into its first and last matrix.
++
++    A conditioned sublayer computes `gate * W_out core(W_in y)` with
++    `y = (I + up diag(adapter_gate) down) (scale * x + shift)`. For fixed
++    conditioning vectors this equals `W_out' core(W_in' x + b_in')` with
++
++        W_in'  = W_in (I + up diag(adapter_gate) down) diag(scale)
++        b_in'  = W_in (I + up diag(adapter_gate) down) shift
++        W_out' = diag(gate) W_out
++
++    Returns `(W_in', b_in', W_out')`, computed in float32 or wider.
++    """
++    dtype = torch.promote_types(w_in.dtype, torch.float32)
++    mixed = w_in.to(dtype)
++    if adapter_gate is not None and up is not None and down is not None:
++        adapter = (mixed @ up.to(dtype)) * adapter_gate.to(dtype)
++        mixed = mixed + adapter @ down.to(dtype)
++    return (
++        mixed * scale.to(dtype),
++        mixed @ shift.to(dtype),
++        gate.to(dtype).unsqueeze(-1) * w_out.to(dtype),
++    )
++
++
++class Dory2FoldedMatrices(nn.Module):
++    """First and last matrix of one conditioned sublayer with the conditioning of one
++    loop table row folded in (`fold_loop_conditioning`). The matrices are buffers
++    updated in place, so compiled stages and CUDA graphs keep valid storage. They
++    are stored in the model dtype also when the checkpoint packs the layer's
++    matrices (`per_tensor_quantization`): the fold starts from the decoded
++    matrices, and the packed originals stay loaded."""
++
++    def __init__(self, layer: "Dory2DecoderLayer", row: int) -> None:
++        super().__init__()
++        self.row = row
++        w_in, w_out = layer.fold_weights()
++        self.register_buffer("w_in", torch.zeros_like(w_in), persistent=False)
++        self.register_buffer("b_in", w_in.new_zeros(w_in.shape[0]), persistent=False)
++        self.register_buffer("w_out", torch.zeros_like(w_out), persistent=False)
++
++    @torch.no_grad()
++    def update(self, cond, w_in, w_out, up, down) -> None:
++        scale, shift, gate, adapter_gate = cond.table[self.row].split(
++            [cond.hidden_size] * 3 + [cond.adapter_rank], dim=-1
++        )
++        folded = fold_loop_conditioning(
++            w_in, w_out, scale, shift, gate, adapter_gate, up, down
++        )
++        for buffer, value in zip((self.w_in, self.b_in, self.w_out), folded):
++            buffer.copy_(value)
++
++
 +class Dory2DecoderLayer(nn.Module):
 +    def __init__(self, config, vllm_config, prefix, layer_idx):
 +        super().__init__()
@@ -3660,9 +4119,31 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +            else None
 +        )
 +
-+    def forward(self, hidden_states, loop_idx=0, cond_idx=0, active=None):
++    def fold_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
++        """The mixer's first and last matrix (both without bias), dense. Packed
++        matrices are decoded, so call this after the weights are processed."""
++        if self.layer_type == "mlp":
++            first, last = self.mixer.up_proj, self.mixer.down_proj
++        elif self.layer_type == "full_attention":
++            first, last = self.mixer.qkv_proj, self.mixer.o_proj
++        else:
++            first, last = self.mixer.in_proj, self.mixer.out_proj
++        return dense_weight(first), dense_weight(last)
++
++    def forward(self, hidden_states, loop_idx=0, cond_idx=0, active=None, folded=None):
 +        residual = hidden_states
 +        hidden_states = self.norm(hidden_states)
++        if folded is not None:
++            # The loop's conditioning is inside `folded`: no table row, adapter or
++            # gate.
++            if self.layer_type == "full_attention":
++                return residual + self.mixer(hidden_states, loop_idx, folded=folded)
++            hidden_states = F.linear(hidden_states, folded.w_in, folded.b_in)
++            if self.layer_type == "mlp":
++                hidden_states = self.mixer.act_fn(hidden_states)
++            else:
++                hidden_states = self.mixer.forward_projected(hidden_states, loop_idx)
++            return residual + F.linear(hidden_states, folded.w_out)
 +        if self.loop_conditioning is not None:
 +            hidden_states, gate = self.loop_conditioning(hidden_states, cond_idx)
 +        if self.layer_type == "mlp":
@@ -3698,6 +4179,14 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +    return (num_loops - 1) * (num_loops + 2) // 2 + step
 +
 +
++def _folded_matrices(model, layers, row):
++    """One `Dory2FoldedMatrices` per layer for a fixed loop table row, or None when
++    the loop conditioning is not folded."""
++    if not model.config.fold_loop_conditioning:
++        return None
++    return nn.ModuleList(Dory2FoldedMatrices(layer, row) for layer in layers)
++
++
 +@support_torch_compile
 +class Dory2InputBlock(nn.Module):
 +    def __init__(self, *, vllm_config, prefix, model):
@@ -3728,10 +4217,25 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +        ]
 +        self.loop_seam = model.loop_seam
 +        self.state_update = model.state_update
++        # Folded conditioning: every request runs `n_recurrent_loops` loops, so
++        # this loop always uses one table row.
++        self.fold_row = loop_table_row(config.n_recurrent_loops, loop)
++        self.folded = _folded_matrices(model, self.layers, self.fold_row)
 +
 +    def forward(
 +        self, state: torch.Tensor, input_h: torch.Tensor, loop_counts: torch.Tensor
 +    ) -> torch.Tensor:
++        if self.folded is not None:
++            loop_input = state + input_h
++            h = (
++                self.loop_seam.entry(loop_input, input_h, self.fold_row)
++                if self.loop
++                else loop_input
++            )
++            for layer, folded in zip(self.layers, self.folded):
++                h = layer(h, self.loop, folded=folded)
++            new_state = self.state_update(state, h, loop_input)
++            return self.loop_seam.exit(state, new_state, self.fold_row)
 +        rows = loop_table_row(
 +            loop_counts.long(), loop_counts.clamp(max=self.loop + 1) - 1
 +        )
@@ -3752,8 +4256,16 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +        config = model.config
 +        self.layers = model.layers[config.n_input_layers + config.n_recurrent_layers :]
 +        self.norm = model.norm_f
++        self.fold_row = loop_table_row(
++            config.n_recurrent_loops, config.n_recurrent_loops
++        )
++        self.folded = _folded_matrices(model, self.layers, self.fold_row)
 +
 +    def forward(self, state: torch.Tensor, loop_counts: torch.Tensor) -> torch.Tensor:
++        if self.folded is not None:
++            for layer, folded in zip(self.layers, self.folded):
++                state = layer(state, folded=folded)
++            return self.norm(state)
 +        rows = loop_table_row(loop_counts.long(), loop_counts)
 +        for layer in self.layers:
 +            state = layer(state, cond_idx=rows)
@@ -3833,6 +4345,25 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +            if layer.loop_conditioning is not None:
 +                layer.loop_conditioning.update(conds)
 +        self.loop_seam.update(conds, steps)
++        if config.fold_loop_conditioning:
++            for stages in (self.stages.loops, (self.stages.output_block,)):
++                for i, layer in enumerate(stages[0].layers):
++                    cond = layer.loop_conditioning
++                    assert cond is not None
++                    # Decode shared weights once for all of this layer's loop copies.
++                    w_in, w_out = layer.fold_weights()
++                    up = (
++                        dense_weight(cond.up_proj) if cond.up_proj is not None else None
++                    )
++                    down = (
++                        dense_weight(cond.down_proj)
++                        if cond.down_proj is not None
++                        else None
++                    )
++                    for stage in stages:
++                        assert stage.folded is not None
++                        stage.folded[i].update(cond, w_in, w_out, up, down)
++                    del w_in, w_out, up, down
 +
 +    def forward(self, input_ids, positions, inputs_embeds, loop_counts, num_loops):
 +        num_tokens = positions.shape[-1]
@@ -3941,6 +4472,11 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +            )
 +        if vllm_config.speculative_config is not None:
 +            raise ValueError("Dory2.0 currently supports plain decoding only")
++        if (
++            config.fold_loop_conditioning
++            and vllm_config.parallel_config.tensor_parallel_size != 1
++        ):
++            raise ValueError("Dory2.0 fold_loop_conditioning requires TP=1")
 +        self.model = Dory2Model(
 +            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
 +        )
@@ -4038,10 +4574,9 @@ index 0000000000000000000000000000000000000000..0df89a2cdb0328bd2781b5ec4114298f
 +            param = params[name]
 +            getattr(param, "weight_loader", default_weight_loader)(param, weight)
 +            loaded.add(name)
-+        self.model.build_loop_tables()
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index 6b8a6739221f4d6c67ff417f770986877b0ac5ce..634b087c87fcb8fca6528aab5bfceaeb6cbad6b1 100644
+index 57303b47ec736086971a50723da246def7772c7e..4eb5fef24294dac68b5e575af055c65f2e0f2b5d 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
 @@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
@@ -4053,10 +4588,10 @@ index 6b8a6739221f4d6c67ff417f770986877b0ac5ce..634b087c87fcb8fca6528aab5bfceaeb
      "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
      "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index 407c8aa4de7441be9be4eb8b7e9cd2f9fcb29094..230c4934689895e6053ebfe22aca431ccd331fcc 100644
+index 8a04d2ed86bb7632e8aefb4f253d56b1f10ed52d..2ae7dd6ef01f54b174a28c5a301fde817cb5db8e 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
-@@ -191,6 +191,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+@@ -193,6 +193,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
      qwen3_vl_nemotron_embed="Qwen3VLNemotronEmbedConfig",
      deepseek_vl_v2="DeepseekVLV2Config",
      dory="DoryConfig",
@@ -4065,10 +4600,10 @@ index 407c8aa4de7441be9be4eb8b7e9cd2f9fcb29094..230c4934689895e6053ebfe22aca431c
      ergo="ErgoConfig",
      k3_dspark="K3DSparkConfig",
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
-index 0127af9145c5c66383a34d0da3d9ba057c802093..b077af98bb99ef300839866a1c29f01ab7e153e0 100644
+index d70741e6e7d9edee0a3afff4d0a450fcb97e362c..03668c5e2fed7cc4d5008c1d6bf857bc271b8c4b 100644
 --- a/vllm/transformers_utils/configs/__init__.py
 +++ b/vllm/transformers_utils/configs/__init__.py
-@@ -28,6 +28,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
+@@ -31,6 +31,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
      "DeepseekVLV2Config": "vllm.transformers_utils.configs.deepseek_vl2",
      "DeepseekV41Config": "vllm.transformers_utils.configs.deepseek_v41",
      "DoryConfig": "vllm.transformers_utils.configs.dory",
@@ -4076,7 +4611,7 @@ index 0127af9145c5c66383a34d0da3d9ba057c802093..b077af98bb99ef300839866a1c29f01a
      "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
      "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
      "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
-@@ -108,6 +109,7 @@ __all__ = [
+@@ -118,6 +119,7 @@ __all__ = [
      "DeepseekVLV2Config",
      "DeepseekV3Config",
      "DoryConfig",
@@ -4086,10 +4621,10 @@ index 0127af9145c5c66383a34d0da3d9ba057c802093..b077af98bb99ef300839866a1c29f01a
      "DotsOCRConfig",
 diff --git a/vllm/transformers_utils/configs/dory2.py b/vllm/transformers_utils/configs/dory2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a130286c55fe6126ffbc4405aaef0bd89b2fabc3
+index 0000000000000000000000000000000000000000..dfc65d32b8806dfa7e9aefb94e9a5b929878d91c
 --- /dev/null
 +++ b/vllm/transformers_utils/configs/dory2.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,153 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
@@ -4117,6 +4652,11 @@ index 0000000000000000000000000000000000000000..a130286c55fe6126ffbc4405aaef0bd8
 +    n_output_layers: int = 14
 +    n_recurrent_loops: int = 4
 +    recurrent_kv_cache_mode: str = "per_loop"
++    # Serve one loop count (n_recurrent_loops) with each loop's conditioning folded
++    # into per-loop copies of the conditioned layers' first and last matrices.
++    # The copies are stored in the model dtype; with per_tensor_quantization they
++    # are built from the decoded matrices and are not packed again.
++    fold_loop_conditioning: bool = False
 +    per_tensor_quantization: dict[str, Any] | None = None
 +    num_attention_heads: int = 24
 +    num_key_value_heads: int = 8
@@ -4223,6 +4763,12 @@ index 0000000000000000000000000000000000000000..a130286c55fe6126ffbc4405aaef0bd8
 +                f"num_loops must be an integer in [1, {self.n_recurrent_loops}]",
 +                parameter="num_loops",
 +            )
++        if self.fold_loop_conditioning and num_loops != self.n_recurrent_loops:
++            raise VLLMValidationError(
++                f"num_loops must be {self.n_recurrent_loops} "
++                "(fold_loop_conditioning serves one loop count)",
++                parameter="num_loops",
++            )
 +        return num_loops
 +
 +    def request_cache_salt(
@@ -4233,10 +4779,10 @@ index 0000000000000000000000000000000000000000..a130286c55fe6126ffbc4405aaef0bd8
 +            return cache_salt
 +        return json.dumps((self.model_type, num_loops, cache_salt))
 diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
-index 2c4cb51821b907e86ac9ef49dc9a9f5c478f6362..866a7ca0caf3ab5d5b83056c528c74768bada67e 100644
+index 9dc9ea9ba28768372b9e0ebad737b19197808bbd..85d690c87f7bbac4f5d367e9a762883676080eee 100644
 --- a/vllm/v1/attention/backends/gdn_attn.py
 +++ b/vllm/v1/attention/backends/gdn_attn.py
-@@ -165,6 +165,9 @@ class GDNAttentionMetadata:
+@@ -173,6 +173,9 @@ class GDNAttentionMetadata:
          None  # shape: [batch - num_spec_decodes + 1,]
      )
  
@@ -4246,7 +4792,7 @@ index 2c4cb51821b907e86ac9ef49dc9a9f5c478f6362..866a7ca0caf3ab5d5b83056c528c7476
      spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
      non_spec_state_indices_tensor: torch.Tensor | None = (
          None  # shape: [batch - num_spec_decodes,]
-@@ -832,6 +835,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+@@ -871,6 +874,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
              aiter_prefill_metadata=aiter_prefill_metadata,
              spec_query_start_loc=spec_query_start_loc,
              non_spec_query_start_loc=non_spec_query_start_loc,
@@ -4257,13 +4803,13 @@ index 2c4cb51821b907e86ac9ef49dc9a9f5c478f6362..866a7ca0caf3ab5d5b83056c528c7476
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 078eb119ce55680313523b3e9652b9c86d4b2c31..7f3b3d4a31e9bfe1ce6ae8e57a0b56a1923e34ba 100644
+index fc26e5116d6b2fca96ccefebeefd8b4086a2902f..44715c20478ec2ce6af7ec40c394af4ac13cd3c4 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1334,6 +1334,17 @@ class EngineCore:
+@@ -1328,6 +1328,17 @@ class EngineCore:
+                 warn_watermarking_override()
+             params.watermarking = True
  
-         if self.vllm_config.aux_output_config.object_key_prefix is not None:
-             prepare_object_request(self.vllm_config, request)
 +        request_cache_salt = getattr(
 +            self.vllm_config.model_config.hf_config, "request_cache_salt", None
 +        )
@@ -4275,11 +4821,11 @@ index 078eb119ce55680313523b3e9652b9c86d4b2c31..7f3b3d4a31e9bfe1ce6ae8e57a0b56a1
 +                request.cache_salt = salt
 +                # Frontends may hash before applying model-specific semantics.
 +                request.block_hashes = None
+         if self.vllm_config.aux_output_config.object_key_prefix is not None:
+             prepare_object_request(self.vllm_config, request)
          frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
-         req = Request.from_engine_core_request(
-             request, self.request_block_hasher, frontend_hashes
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index 6304fd092f31bbfcc6bfd007053be47b43437235..6c264d18f78002aeba240d6a9993146046c5b294 100644
+index 805448ddcaf3a520a2902a9a5a57b4df64b5263e..4f357f26bcd2296407bae51278646979fbe60e96 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
 @@ -192,6 +192,12 @@ class InputProcessor:
@@ -4365,7 +4911,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca4
              return max(measured - sum(mem_samples) + full_estimate, 0)
          finally:
 diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
-index daaadc1db3f0810452f73855856fb666c3a18628..3fd9236f2936ecb2bbec3d73ee386a9660139a30 100644
+index fbff84e970e8f279d2086009e611ea00a53eb995..24c1439d4d0f5a9b891d7312c588d2497cc80b18 100644
 --- a/vllm/v1/worker/gpu/model_states/interface.py
 +++ b/vllm/v1/worker/gpu/model_states/interface.py
 @@ -1,6 +1,7 @@

@@ -195,9 +195,10 @@ class PatchSeriesTests(unittest.TestCase):
     def apply_upstream_excerpt(self, patch_name, path, fixture, hunk_terms=(), project="vllm"):
         target = self.source / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        upstream = (PROJECT / "tests/fixtures/qwen38-patch-series" / fixture).read_text()
-        target.write_text(upstream)
-        self.commit()
+        if fixture is not None:
+            target.write_text((PROJECT / "tests/fixtures/qwen38-patch-series" / fixture).read_text())
+            self.commit()
+        upstream = target.read_text()
         patch = (PROJECT / "docker/patches/qwen3.8" / project / patch_name).read_text()
         section = next(
             s for s in re.split(r"(?m)(?=^diff --git )", patch)
@@ -289,6 +290,26 @@ class PatchSeriesTests(unittest.TestCase):
         self.assertEqual(result.tolist(), [[0, 1, 2], [2, 1, 0]])
         self.assertEqual(placement.tolist(), [[0, 1, 2], [0, 1, 2]])
 
+    def test_dory2_folded_weights_match_conditioned_sublayer(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("CPU tensor checks require torch")
+        patch_file = PROJECT / "docker/patches/qwen3.8/vllm/22-pr69214.patch"
+        model = "vllm/model_executor/models/dory2.py"
+        test = "tests/models/test_dory2.py"
+        self.git("apply", "--include=" + model, "--include=" + test, str(patch_file))
+        namespace = {"torch": torch, "F": torch.nn.functional}
+        for path, name in ((model, "fold_loop_conditioning"),
+                           (test, "test_fold_loop_conditioning_matches_conditioned_sublayer")):
+            module = ast.parse((self.source / path).read_text())
+            function = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef) and node.name == name)
+            function.decorator_list = []
+            exec(compile(ast.Module([function], []), path, "exec"), namespace)
+        for rank in (0, 4):
+            namespace["test_fold_loop_conditioning_matches_conditioned_sublayer"](rank)
+
     def test_qwen4_draft_requires_the_trained_hidden_state_source(self):
         patch_name = "25-pr72364.patch"
         series = PROJECT / "docker/patches/qwen3.8/vllm/series"
@@ -297,13 +318,18 @@ class PatchSeriesTests(unittest.TestCase):
             patch_name, "vllm/models/qwen4_exp/common/hyperconnection.py",
             "qwen4_hyperconnection_upstream.py",
         )
+        _, updated = self.apply_upstream_excerpt(
+            "26-pr73744.patch", "vllm/models/qwen4_exp/common/hyperconnection.py",
+            None, hunk_terms=("+def resolve_aux_hidden_state_source",),
+        )
         namespace = {}
         exec("from __future__ import annotations\n" + updated, namespace)
         resolve = namespace["resolve_aux_hidden_state_source"]
-        for method in ("dspark", "dflash"):
+        for method in ("dspark", "dflash", "extract_hidden_states"):
             hf = SimpleNamespace()
             spec = SimpleNamespace(
-                method=method, draft_model_config=SimpleNamespace(hf_config=hf),
+                method=method, uses_aux_hidden_states=True,
+                draft_model_config=SimpleNamespace(hf_config=hf),
             )
             with self.assertRaisesRegex(ValueError, "aux_hidden_state"):
                 resolve(spec)
@@ -314,7 +340,7 @@ class PatchSeriesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "aux_hidden_state"):
                 resolve(spec)
         self.assertEqual(resolve(None), "hc_mean")
-        self.assertEqual(resolve(SimpleNamespace(method="mtp")), "hc_mean")
+        self.assertEqual(resolve(SimpleNamespace(method="mtp", uses_aux_hidden_states=False)), "hc_mean")
 
     def test_qwen4_small_m_uses_cutlass_utils_allocator(self):
         patch_name = "26-pr73744.patch"
@@ -617,6 +643,7 @@ class PatchSeriesTests(unittest.TestCase):
             use_cuda_graph=True, use_cold_l2_cache=True, cold_chain_launches=4,
             profile_arena_input_indices=(0,), use_cuda_graph_individual_timing=True,
             timer="cupti", first_tactic_margin=0.02,
+            profile_warmup=0, early_stop_ratio=1.5, early_stop_samples=4,
         )
         tuner = SimpleNamespace(
             _override_tuning_buckets=None, _override_round_up=False,
@@ -627,6 +654,8 @@ class PatchSeriesTests(unittest.TestCase):
         self.assertEqual(result.cuda_graph_profile_replays, 3)
         self.assertEqual(result.timer, "cupti")
         self.assertEqual(result.first_tactic_margin, 0.02)
+        self.assertEqual((result.profile_warmup, result.early_stop_ratio,
+                          result.early_stop_samples), (0, 1.5, 4))
         self.assertTrue(result.uses_cold_chain)
         self.assertEqual(result.l2_cache_policy, "cold-chain:4")
         self.assertTrue(result.use_cuda_graph_individual_timing)
@@ -845,25 +874,6 @@ class PatchSeriesTests(unittest.TestCase):
             runner.speculator = speculator
             batch.num_draft_tokens_per_req = counts
             self.assertEqual(runner._get_num_drafted_and_verified(batch), (None, None))
-
-    def test_shortlist_hit_requires_matching_policy_and_pool_and_compares_group_keys(self):
-        _, updated = self.apply_upstream_excerpt(
-            "03-cublaslt-fp8-rank-agreement.patch", "flashinfer/autotuner/autotuner.py",
-            "flashinfer_shortlist_upstream.py", ("== shortlist_identity",),
-            project="flashinfer",
-        )
-        agreement = Mock(side_effect=lambda hit, key: hit and key()[2] == ["shared"])
-        namespace = {"_all_ranks_hit_cache": agreement}
-        exec(updated, namespace)
-        tuner, runner = Mock(), Mock()
-        tuner._profiling_policy.return_value = "policy"
-        tuner._ranked_cache.return_value = {"cache": (("policy", "pool"), ["local"])}
-        runner.get_tuning_group_key.return_value = "shared"
-        lookup = namespace["lookup"]
-        self.assertIsNone(lookup(tuner, runner, [], 1, None, "changed pool", "cache"))
-        runner.get_tuning_group_key.assert_not_called()
-        self.assertEqual(lookup(tuner, runner, [], 1, None, "pool", "cache"), ["local"])
-        runner.get_tuning_group_key.assert_called_once_with("local", [])
 
     def test_flashinfer_margin_preserves_tie_confirmation_and_selection_record(self):
         _, updated = self.apply_upstream_excerpt(

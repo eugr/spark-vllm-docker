@@ -5,7 +5,7 @@ Upstream-PR: https://github.com/flashinfer-ai/flashinfer/pull/5943
 Upstream-Commit: 15c5c8d21388c118558c8370299204aa4b110ced
 Integration-Base: 431c9687f3bb9a048e194c74a178d7cfb02b1585
 Autotuner-Integration-Base: b1cc4f35a5e30bdf378ccb5f6c398ce154375774
-Refresh-Base: e6ef468cd7ecd78036bd35bcb720618dfcc12115
+Refresh-Base: 75e3017d5bb042077e4bf4f2503d5fb52df52a1e
 
 Preserve upstream cold-chain and individual timing, dataclass overrides,
 and SM107 low-M GEMM dispatch. Preserve collective CUPTI fallback and
@@ -31,10 +31,10 @@ index 75981b78..b0b400a7 100644
      # Guards: `_cute_dsl_mm_tf32_requirement` / `_cublas_mm_tf32_requirement`
      # in flashinfer/gemm/gemm_base.py.
 diff --git a/flashinfer/autotuner/autotuner.py b/flashinfer/autotuner/autotuner.py
-index 3c3a1a28..617db759 100644
+index 7341cc51..843b734b 100644
 --- a/flashinfer/autotuner/autotuner.py
 +++ b/flashinfer/autotuner/autotuner.py
-@@ -610,6 +610,16 @@ class TuningConfig:
+@@ -647,6 +647,16 @@ class TuningConfig:
              Cold-L2 profiling uses a separate measurement path. This
              choice is recorded as tuning provenance because it can change the
              winner; ordinary lookup can still consume that winner.
@@ -48,19 +48,19 @@ index 3c3a1a28..617db759 100644
 +        first_tactic_margin (float): Keep the first tactic of ``runners[0]``
 +            (by convention its untuned default) unless another candidate is
 +            faster by more than this fraction. ``0.0`` selects the minimum.
-     """
- 
-     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
-@@ -631,6 +641,8 @@ class TuningConfig:
+         profile_warmup: Untimed eager calls per candidate before measurement.
+             ``None`` uses the autotuner default.
+         early_stop_ratio: Cold-L2 graph profiling only. After
+@@ -677,6 +687,8 @@ class TuningConfig:
      # (e.g. token_selected_experts in MoE workloads).
      inputs_pre_hook: Callable | None = None
      use_cuda_graph_individual_timing: bool = False
 +    timer: str | None = None
 +    first_tactic_margin: float = 0.0
- 
-     @property
-     def uses_cold_chain(self) -> bool:
-@@ -3821,6 +3833,20 @@ class AutoTuner:
+     profile_warmup: int | None = None
+     early_stop_ratio: float | None = None
+     early_stop_samples: int = 3
+@@ -4259,6 +4271,20 @@ class AutoTuner:
                                  ),
                                  self._tie_tolerance,
                              )
@@ -81,7 +81,7 @@ index 3c3a1a28..617db759 100644
                              _, runner_id, tactic = measured[winner]
                              # Publish and look up coverage using the prepared runners'
                              # hashes, but the pool signatures read before enumeration.
-@@ -4710,9 +4736,16 @@ class AutoTuner:
+@@ -5286,9 +5312,16 @@ class AutoTuner:
          # fallback).
          profile_exc: Optional[BaseException] = None
          try:
@@ -101,7 +101,7 @@ index 3c3a1a28..617db759 100644
              use_cupti = False
              cupti_error = None
              if cupti_requested:
-@@ -4963,7 +4996,7 @@ class AutoTuner:
+@@ -5550,7 +5583,7 @@ class AutoTuner:
  
              spans_ms = _cupti_measure_spans(
                  run_iteration,
