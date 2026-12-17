@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #66909] [Bugfix][MLA][SM120] Enable sparse DCP through the 
 Upstream-PR: https://github.com/vllm-project/vllm/pull/66909
 Upstream-Commit: 5a535857240aec09c08ab52dbed18db834eb3857
 Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
-Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
+Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
 
 diff --git a/.buildkite/test_areas/attention.yaml b/.buildkite/test_areas/attention.yaml
 index a312b7e5db519cc9a4e276db9b8ec50d24269b23..be95357126d2a594428e46136d7188e133c96de0 100644
@@ -33,10 +33,10 @@ index a312b7e5db519cc9a4e276db9b8ec50d24269b23..be95357126d2a594428e46136d7188e1
 +  commands:
 +  - pytest -v -s v1/attention/test_flashinfer_sparse_mla_sm120_api.py
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
-index 9c13f9d50f52c084519d8a3f893b2bf38d53b4c1..aea80c4c1e2f46bbe19909c289b32db93d30ff37 100644
+index a55118aff985f71e8ccc77a72123636dafc62c9d..aaa30b80103213ebd73bf5870a385a7618c41818 100644
 --- a/docs/serving/context_parallel_deployment.md
 +++ b/docs/serving/context_parallel_deployment.md
-@@ -106,6 +106,22 @@ weights are already replicated. The local weights are retained for smaller
+@@ -171,6 +171,22 @@ weights are already replicated. The local weights are retained for smaller
  batches. This trades memory and projection work for less communication; benchmark
  the threshold on the intended hardware and workload.
  
@@ -56,9 +56,9 @@ index 9c13f9d50f52c084519d8a3f893b2bf38d53b4c1..aea80c4c1e2f46bbe19909c289b32db9
 +prefill. RoPE and native NoPE packed cache layouts use the same DCP path.
 +HiSparse host-backed KV cache does not support DCP.
 +
- ## Technical Discussions
+ ## CLI options
  
- The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
+ The flags below control context-parallel sizing, KV interleaving, and DCP communication:
 diff --git a/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py b/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py
 index 3e5848d996ba989bd46982fecb7bdacb5a697c21..71e0f6097f1a1dceea77029c75d6305f60b84969 100644
 --- a/tests/v1/attention/test_flashinfer_sparse_mla_sm120_api.py

@@ -51,6 +51,14 @@ The vLLM order is:
     for each expert during weight preparation. A vector selects per-expert
     scaling in FlashInfer and prevents both Gemma NVFP4 recipes from starting.
     [FlashInfer #10373](https://github.com/flashinfer-ai/flashinfer/pull/10373)
+17. [Dynamic expert offload](#dynamic-expert-offload) with incremental EPLB,
+    CUDA expert tiers, staging, prefetch and DSpark draft compatibility.
+18. [#72364](https://github.com/vllm-project/vllm/pull/72364) enables
+    [DSpark and DFlash for Qwen4Exp](#qwen4exp-speculative-decoding) with
+    auxiliary hidden states from the HyperConnection layers.
+19. [#73744](https://github.com/vllm-project/vllm/pull/73744) uses
+    `cutlass.utils.SmemAllocator` in the NVIDIA Qwen4Exp small-M kernel for
+    compatibility with the image's CUTLASS DSL 4.7.0 pin.
 
 Disk-offloaded PLE tables from
 [#59958](https://github.com/vllm-project/vllm/pull/59958) are supplied by upstream
@@ -79,7 +87,37 @@ Canonical NVFP4 W4A4 MoE from
 [#5863](https://github.com/flashinfer-ai/flashinfer/pull/5863) is supplied by
 upstream commit `397b9607c83cf201f3c44684c555c3698869b6bd`.
 
+## Dynamic expert offload
+
+Patch 24 carries the full eight changes from `reduced-stack-20261217` by
+Kaloyan Naumov and Drew Botwinick. The original
+[integration](https://github.com/dbotwinick/vllm/tree/e057d5aa1b1f35761386117435a5047c3ae805d0)
+targets vLLM `1bafc737293f1bc52ae1240cf8eb6cc93c986138`. Its combined diff,
+including the optimization that copies only host-backed bytes, is rebased
+after patch 23. The patch header records the source digest and community PRs.
+The [Apache 2.0 license](vllm/24-dynamic-expert-offload.LICENSE) accompanies it.
+
+See the [build and serving flags](../../../README.md#1-building-the-docker-image).
+LFRU uses frequency and recency to move active experts into device slots.
+It requires a single CUDA rank, no redundant experts, incremental rebalancing
+and at least two moves per rank for a swap. Sleep mode is unsupported.
+For DSpark, set `"draft_enable_eplb":false` in `--speculative-config` to
+keep tiering on the target only.
+
+Optional `--cpu-offload-stage-min-tokens auto --cpu-offload-stage-prefetch`
+uses two device buffers per layout to overlap transfers with computation on
+large steps outside CUDA graphs. Budget for those buffers separately.
+The bundle's serving results are for a DGX Station GB300. Its memory settings
+and performance figures do not establish a serving configuration for Spark.
+
 ## Integration and refresh
+
+The December 17 regular vLLM series applies to
+`81d0c4e40c4821867615da73379c7624d2ea66b6`. The offload integration keeps
+upstream's `lpt_2d` policy and separate prefill statistics alongside
+`incremental`. Earlier patches follow upstream's `QuantSpec`, draft early
+exit and worker allocation contexts. Patch 17 materializes deferred reads
+before the new loader transforms incoming weights.
 
 The December 13 regular stack applies to vLLM
 `b052dcda175ed3cd9c912dce9ee367c4a54db757` and FlashInfer
@@ -781,6 +819,22 @@ regular FlashInfer and vLLM wheels when introducing or updating this series.
 
 ## Runtime options
 
+### Qwen4Exp speculative decoding
+
+For Qwen4Exp with a `dspark` or `dflash` draft, `aux_hidden_state` must match
+the hidden states used to train the draft. If the draft checkpoint omits
+this setting, pass the matching value with `--hf-overrides`.
+
+- `--hf-overrides '{"aux_hidden_state":"hc_mean"}'` selects the mean of the
+  HyperConnection streams.
+- `--hf-overrides '{"aux_hidden_state":"hc_mix"}'` selects the mixed attention
+  input and uses the final mixer at the last boundary.
+
+Missing or unsupported values raise an error. Auxiliary states cannot cross
+pipeline stages. Native MTP and n-gram decoding need no override.
+
+### Flash Next loading and expert scales
+
 `--load-format b12x` is opt-in for Qwen3.8 Flash Next NVFP4 and its embedded
 MTP draft (the upstream `Qwen4Exp` classes). This backport supports Spark with
 TP=1 or TP=2, without EP, DP, pipeline/context parallelism, EPLB, sleep mode,
@@ -808,6 +862,8 @@ or ubatching. With the option unset, the default loader continues decoding CSF
 scales through #60646. The additional post-load heap trim defaults to enabled;
 set `VLLM_TRIM_HOST_HEAP_AFTER_LOAD=0` to disable that trim. GPU execution of the
 resident-scale path remains unvalidated.
+
+### Draft vocabulary
 
 The series supplies capabilities; recipe choices remain explicit. In particular,
 `--prefix-match-unit 48`, adaptive draft depth, and dynamic kernel backends are

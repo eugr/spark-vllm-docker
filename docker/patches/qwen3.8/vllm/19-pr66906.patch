@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #66906] [Perf][MLA][DCP] Gather prefill queries before late
 Upstream-PR: https://github.com/vllm-project/vllm/pull/66906
 Upstream-Commit: 517ec5a29259ba06ec7986dc933ef0182667e8ec
 Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
-Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
+Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
 
 diff --git a/.buildkite/test_areas/distributed.yaml b/.buildkite/test_areas/distributed.yaml
 index a793d80a9dcd7f315010d33979d28262a2ead1a2..a64672d963a952e9f53158fd266ccc0395c98226 100644
@@ -17,12 +17,12 @@ index a793d80a9dcd7f315010d33979d28262a2ead1a2..a64672d963a952e9f53158fd266ccc03
    mirror:
      amd:
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
-index 8b611f9de958690eb83e5623cdf15c20c0899bae..9c13f9d50f52c084519d8a3f893b2bf38d53b4c1 100644
+index 337812d76cf110309f702cb7462d75074cfc6b74..a55118aff985f71e8ccc77a72123636dafc62c9d 100644
 --- a/docs/serving/context_parallel_deployment.md
 +++ b/docs/serving/context_parallel_deployment.md
-@@ -74,6 +74,38 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
- `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
- constraints described above.
+@@ -139,6 +139,38 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
+     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
+     - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
  
 +### Gather MLA queries before latent expansion
 +
@@ -56,9 +56,9 @@ index 8b611f9de958690eb83e5623cdf15c20c0899bae..9c13f9d50f52c084519d8a3f893b2bf3
 +batches. This trades memory and projection work for less communication; benchmark
 +the threshold on the intended hardware and workload.
 +
- ## Technical Discussions
+ ## CLI options
  
- The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
+ The flags below control context-parallel sizing, KV interleaving, and DCP communication:
 diff --git a/tests/distributed/test_mla_query_gather.py b/tests/distributed/test_mla_query_gather.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..69676b457c229dc80d1c40fcd17b7c22134b66ce

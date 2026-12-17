@@ -6,7 +6,7 @@ Upstream-Commit: 8056937db4e2266f3ef9cfb99c6a98e843f652f3
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: b3e873624f0665299a3f901a8df38ad40e10ad8d
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: a5a902d02328e48493775ed75e352059e9d3b3b0
+Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
 
 Combine the latest sparse draft API with #60226 checkpoint-quantized heads.
 Use draft_lm_head_quantization, a fixed rank-256 scorer and TP=1 validation.
@@ -1521,29 +1521,31 @@ index 000000000000..6c6825a0f5ac
 +        # the target lm_head after weight updates.
 +        model.draft_token_map_head = draft_vocab.rows
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
-index 57bb87301e42d6208f3f1bd937462eaf3700b7a9..35a3d6197eef38dd3f70d8ed72e1584bcd45744d 100644
+index 156f875da8a6f876bb08a387e661403e39ccc302..b8d64e7a52c4350b5849190f82a95d921f9eed48 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
-@@ -32,5 +32,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -27,6 +27,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     DEFAULT_VOCAB_PADDING_SIZE,
      ParallelLMHead,
      UnquantizedEmbeddingMethod,
 +    VocabParallelEmbedding,
  )
  from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
  from vllm.model_executor.parameter import (
-@@ -218,6 +219,10 @@
+@@ -274,7 +275,11 @@ def lm_head_padding_size(tp_size: int) -> int:
+     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
  
  
--def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+-def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> ParallelLMHead:
 +def _quantize_copy(
 +    lm_head: VocabParallelEmbedding,
-+    quantization: str,
++    quantization: QuantSpec,
 +    token_ids: torch.Tensor | None = None,
 +) -> ParallelLMHead:
      if (
          not isinstance(
              lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
-@@ -229,22 +234,31 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
+@@ -286,23 +291,32 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
              "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
              "without bias."
          )
@@ -1565,46 +1567,49 @@ index 57bb87301e42d6208f3f1bd937462eaf3700b7a9..35a3d6197eef38dd3f70d8ed72e1584b
              padding_size=lm_head.padding_size,
              prefix=lm_head.prefix,
              disable_tp=lm_head.disable_tp,
-             quant_method=_LM_HEAD_METHODS[quantization](),
+             quant_config=lm_head_quant_config(quantization),
          )
--    # Never loaded: a new param sharing the source storage, never a copy of it.
--    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
+-    # Never loaded: the weight reads the source storage, never a copy of it.
 +    # Never loaded: a new param sharing the source storage, never a copy of
 +    # it, unless only some rows are kept.
 +    weight = lm_head.weight.data
 +    if token_ids is not None:
 +        weight = weight.new_zeros(head.weight.shape)
 +        weight[:num_rows] = lm_head.weight.data[token_ids]
-+    head.weight = torch.nn.Parameter(weight, requires_grad=False)
-     head.quant_method.process_weights_after_loading(head)
-     # The copy is never loaded. The online loader wrapper captures the layer,
-     # so keeping it would leave each copy to the cycle collector.
-@@ -254,13 +268,17 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
+     head.weight = ModelWeightParameter(
+-        data=lm_head.weight.data,
++        data=weight,
+         input_dim=1,
+         output_dim=0,
+         weight_loader=_quantized_at_load,
+@@ -316,27 +330,32 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
      return head
  
  
 -# Each quantized copy maps to the head it is derived from. Weak keys, and no
 -# module attribute, so the copy never owns the source as a submodule.
--_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
+-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec]] = (
+-    WeakKeyDictionary()
+-)
 +# Each quantized copy maps to the head and rows it is derived from. Weak keys,
 +# and no module attribute, so the copy never owns the source as a submodule.
 +_SOURCES: WeakKeyDictionary[
-+    Module, tuple[VocabParallelEmbedding, str, torch.Tensor | None]
++    Module, tuple[VocabParallelEmbedding, QuantSpec, torch.Tensor | None]
 +] = WeakKeyDictionary()
  
  
  def quantized_lm_head_copy(
--    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
+-    lm_head: ParallelLMHead, quantization: QuantSpec
 +    lm_head: VocabParallelEmbedding,
-+    quantization: Literal["fp8", "nvfp4"],
++    quantization: QuantSpec,
 +    token_ids: torch.Tensor | None = None,
  ) -> ParallelLMHead:
      """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
  
-@@ -269,12 +287,15 @@ def quantized_lm_head_copy(
-     platform's W4A16 kernel. `lm_head` is left
-     unchanged and no bf16 copy of its weight is made. The copy is derived state:
-     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+-    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
++    `lm_head` is left unchanged and only selected rows are copied. The copy
+     is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
+     changes.
 +
 +    With `token_ids` (tensor parallel size 1 only), the copy holds just those
 +    rows of `lm_head`, in that order, padded like any lm_head.
@@ -1617,9 +1622,9 @@ index 57bb87301e42d6208f3f1bd937462eaf3700b7a9..35a3d6197eef38dd3f70d8ed72e1584b
 -    _SOURCES[head] = (lm_head, quantization)
 +    _SOURCES[head] = (lm_head, quantization, token_ids)
      logger.info(
-         "Quantized a %s copy of the lm_head (%d x %d per rank).",
-         quantization,
-@@ -314,7 +335,8 @@ def share_source_lm_heads(model: Module) -> None:
+         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
+         head.output_size_per_partition,
+@@ -377,7 +396,8 @@ def share_source_lm_heads(model: Module) -> None:
          (module, name, child)
          for module in model.modules()
          for name, child in module.named_children()
@@ -1821,7 +1826,7 @@ index 86a9366..26872b5 100644
  
  class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):
 diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
-index 2811b1b8..048c8ea7 100644
+index f3e9e93946d07a24ae8a44e2ef69b0977525204d..c9114c86bbae932ae5bbe6d7e4ee052f22cbe2e9 100644
 --- a/vllm/model_executor/models/qwen3_dflash.py
 +++ b/vllm/model_executor/models/qwen3_dflash.py
 @@ -19,6 +19,7 @@ from vllm.distributed import (
@@ -1831,8 +1836,8 @@ index 2811b1b8..048c8ea7 100644
 +from vllm.model_executor.layers.draft_vocab import draft_logits_to_target
  from vllm.model_executor.layers.layernorm import RMSNorm
  from vllm.model_executor.layers.linear import (
-     QKVParallelLinear,
-@@ -1108,17 +1109,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+     ColumnParallelLinear,
+@@ -1146,17 +1147,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
          hidden_states: torch.Tensor,
      ) -> torch.Tensor | None:
          logits = self.logits_processor(self.lm_head, hidden_states)
@@ -1991,19 +1996,19 @@ index fa2f11bc9e7f2b1a474d4d024155f6d33ae08afa..be89a8c29b0b99cb951b27b92bcaa955
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
          def remap_weight_names():
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index 594c3b84e131..172079329d57 100644
+index d842e42f9ece2694ccd4e5c87b0b53bf2f46ebf2..85ef25b7021d32c15ab8f1cad206ae4b7cca54a3 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-@@ -46,6 +46,8 @@ def share_target_lm_head(
+@@ -45,6 +45,8 @@ def share_target_lm_head(
      target_lm_head: nn.Module | None,
-     quantization: Literal["fp8", "nvfp4"] | None,
+     quantization: QuantSpec | None,
      can_share: bool = True,
 +    *,
 +    defer_quantization: bool = False,
  ) -> nn.Module | None:
      """Install the target lm_head, or its quantized copy, on a drafter that
      shares it. Returns the installed head, or None if the drafter keeps its own.
-@@ -63,7 +65,7 @@ def share_target_lm_head(
+@@ -67,7 +69,7 @@ def share_target_lm_head(
              )
          return None
      head = target_lm_head
@@ -2012,7 +2017,7 @@ index 594c3b84e131..172079329d57 100644
          head = quantized_lm_head_copy(target_lm_head, quantization)
      if draft_lm_head is not None:
          del draft_model.lm_head
-@@ -141,6 +143,8 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -142,6 +144,8 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
          eagle_model,
          get_target_lm_head(target_model, target_language_model),
          speculative_config.draft_lm_head_quantization,
@@ -2021,7 +2026,7 @@ index 594c3b84e131..172079329d57 100644
      )
      if draft_head is not None:
          # MTP layers route logits through layer.shared_head.head, not
-@@ -154,6 +158,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -155,6 +159,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                      del sh.head
                      sh.head = draft_head
  

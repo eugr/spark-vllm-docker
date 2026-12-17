@@ -1,6 +1,7 @@
 Subject: [PATCH] Refresh checkpoint-quantized draft heads with prefix-row selection
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: 28c245c0f874c31e11b437503e94174446b1b361
+Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
 
 Keep the existing explicit token-map path for the packaged Flash Next vocabulary.
 
@@ -292,10 +293,34 @@ index ccb80cb07a71599d6b0cfeceb51232df833a5bba..72d5d11b4bfe1c9d10c970cefff93ef9
  
          if self.draft_token_map is not None and self.method != "mtp":
 diff --git a/vllm/model_executor/layers/draft_vocab.py b/vllm/model_executor/layers/draft_vocab.py
-index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244dddbda10 100644
+index 921f97413097e0aff9766d26f8ccbde71a203f99..4d3ee621c98acf5813f8a8182488c2c3a39bfba2 100644
 --- a/vllm/model_executor/layers/draft_vocab.py
 +++ b/vllm/model_executor/layers/draft_vocab.py
-@@ -48,6 +48,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -22,13 +22,14 @@ verifies with its full head, so only the acceptance length can change.
+
+ import json
+ from collections.abc import Callable, Iterable, Iterator
+-from typing import TYPE_CHECKING, Literal
++from typing import TYPE_CHECKING
+
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+
+ from vllm import _custom_ops as ops
++from vllm.config.quantization import QuantSpec
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -40,6 +41,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     kFp8DynamicTensorSym,
+     kFp8StaticChannelSym,
++    kNvfp4Static,
+     weight_amax,
+ )
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -48,6 +50,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
      VocabParallelEmbedding,
  )
  from vllm.triton_utils import tl, triton
@@ -304,7 +329,30 @@ index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244
  from vllm.utils.torch_utils import set_default_torch_dtype
  
  if TYPE_CHECKING:
-@@ -490,6 +492,60 @@ def draft_ids_to_target(
+@@ -95,7 +99,7 @@ _CHUNK = 16384
+
+
+ def _quantize_rows(
+-    weight: torch.Tensor, quantization: str, ids: torch.Tensor | None = None
++    weight: torch.Tensor, quantization: QuantSpec | str, ids: torch.Tensor | None = None
+ ) -> tuple[torch.Tensor, ...]:
+     """Weight-only quantized `weight[ids]` (all rows by default).
+
+@@ -103,6 +107,13 @@ def _quantize_rows(
+     `(packed_e2m1, e4m3_block_scales, global_scale)` for "nvfp4". The NVFP4
+     global scale covers all of `weight`, so any subset quantizes the same way.
+     """
++    if not isinstance(quantization, str):
++        if quantization.weight == kFp8StaticChannelSym:
++            quantization = "fp8"
++        elif quantization.weight == kNvfp4Static:
++            quantization = "nvfp4"
++        else:
++            raise ValueError("Dynamic draft rows require FP8 per channel or NVFP4.")
+     if ids is None:
+         ids = torch.arange(weight.shape[0], device=weight.device)
+     if quantization == "nvfp4":
+@@ -490,6 +501,60 @@ def draft_ids_to_target(
      return draft_ids + draft_id_to_target_id[draft_ids]
  
  
@@ -365,7 +413,7 @@ index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244
  class DraftVocab:
      """Draft logits over a subset of the target vocabulary.
  
-@@ -528,12 +584,16 @@ class DraftVocab:
+@@ -528,12 +593,16 @@ class DraftVocab:
          # Set by load_token_map.
          self.token_ids: torch.Tensor | None = None
          self.rows: _Rows | ParallelLMHead | None = None
@@ -382,7 +430,7 @@ index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244
          if self.token_ids is not None:
              listed, picked = self._token_map_logits(hidden_states)
              if picked is not None:
-@@ -553,6 +613,8 @@ class DraftVocab:
+@@ -553,6 +622,8 @@ class DraftVocab:
          self, lm_head: VocabParallelEmbedding, hidden_states: torch.Tensor
      ) -> torch.Tensor:
          """Greedy target token ids without materializing full logits."""
@@ -391,7 +439,25 @@ index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244
          if self.token_ids is not None:
              listed, picked = self._token_map_logits(hidden_states)
              listed_max, listed_col = listed.max(dim=-1)
-@@ -795,16 +857,199 @@ class DraftVocab:
+@@ -604,7 +675,7 @@ class DraftVocab:
+         lm_head: VocabParallelEmbedding,
+         token_ids: torch.Tensor,
+         dynamic_rows: int = 0,
+-        quantization: Literal["fp8", "nvfp4"] | None = None,
++        quantization: QuantSpec | str | None = None,
+     ) -> None:
+         """Restrict drafting to the `token_ids` rows of `lm_head`.
+
+@@ -687,7 +758,7 @@ class DraftVocab:
+                 )
+
+                 self.rows = quantized_lm_head_copy(head, quantization, self.token_ids)
+-            row_format = quantization or str(weight.dtype)
++            row_format = str(quantization or weight.dtype)
+             if dynamic_rows > 0:
+                 self._init_dynamic_rows(
+                     lambda ids: weight[ids], vocab_size, quantization is not None
+@@ -799,16 +870,199 @@ class DraftVocab:
          return logits, (picked, picks)
  
  
@@ -593,36 +659,32 @@ index 6c6825a0f5acad03af25a33ec6a38d932801021c..4210d2f6e5175de7e399c401f6c04244
      eos_ids: list[int] = []
      for eos in (
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
-index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fae95f019b 100644
+index b8d64e7a52c4350b5849190f82a95d921f9eed48..ac1941a29163424d07bd6971b0c0b6e313b115dd 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
-@@ -6,12 +6,14 @@ private quantized copies of an already-loaded lm_head for speculative-decoding
- drafters (`draft_lm_head_quantization`)."""
+@@ -5,12 +5,14 @@ linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
+ drafters."""
  
  from abc import abstractmethod
 +from collections.abc import Callable
  from itertools import chain
  from math import lcm
- from typing import ClassVar, Literal
+ from typing import TYPE_CHECKING, ClassVar
  from weakref import WeakKeyDictionary
  
  import torch
 +import torch.nn.functional as F
  from torch.nn import Module, Parameter
  
- from vllm.logger import init_logger
-@@ -19,6 +21,7 @@ from vllm.model_executor.kernels.linear import (
+ from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+@@ -19,10 +21,19 @@ from vllm.model_executor.kernels.linear import (
      MPLinearKernel,
      MPLinearLayerConfig,
      choose_mp_linear_kernel,
 +    init_nvfp4_linear_kernel,
  )
  from vllm.model_executor.layers.linear import UnquantizedLinearMethod
- from vllm.model_executor.layers.quantization.online.fp8 import (
-@@ -28,7 +31,14 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
- from vllm.model_executor.layers.quantization.online.nvfp4 import (
-     Nvfp4WeightOnlyOnlineLinearMethod,
- )
+ from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 -from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 +from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
 +    FLOAT4_E2M1_MAX,
@@ -630,12 +692,13 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 +)
 +from vllm.model_executor.layers.quantization.utils.quant_utils import (
 +    QuantKey,
++    kNvfp4Static,
 +    weight_amax,
 +)
  from vllm.model_executor.layers.vocab_parallel_embedding import (
      DEFAULT_VOCAB_PADDING_SIZE,
      ParallelLMHead,
-@@ -214,6 +224,54 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
+@@ -258,6 +269,54 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
          return self.kernel.apply_weights(layer, x, bias)
  
  
@@ -687,19 +750,19 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 +        return self.kernel.apply_weights(layer, x, bias)
 +
 +
- _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
-     "fp8": Fp8PtpcOnlineLinearMethod,
-     "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
-@@ -236,7 +294,7 @@ def lm_head_padding_size(tp_size: int) -> int:
+ def lm_head_quant_config(quantization: QuantSpec) -> "OnlineQuantizationConfig":
+     """The quantization config of a drafter lm_head built outside the model's
+     own config: a copy of the target lm_head, or a head the drafter builds."""
+@@ -278,7 +337,7 @@ def lm_head_padding_size(tp_size: int) -> int:
  def _quantize_copy(
      lm_head: VocabParallelEmbedding,
-     quantization: str,
+     quantization: QuantSpec,
 -    token_ids: torch.Tensor | None = None,
 +    selection: int | torch.Tensor | None = None,
  ) -> ParallelLMHead:
      if (
          not isinstance(
-@@ -249,30 +307,38 @@ def _quantize_copy(
+@@ -291,16 +350,20 @@ def _quantize_copy(
              "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
              "without bias."
          )
@@ -709,13 +772,12 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 -        num_rows = org_rows = token_ids.numel()
 +    assert selection is None or lm_head.tp_size == 1
 +    rows, org_rows = lm_head.num_embeddings, lm_head.org_vocab_size
-+    method = _LM_HEAD_METHODS[quantization]
++    use_prefix_method = False
 +    if isinstance(selection, torch.Tensor):
 +        rows = org_rows = selection.numel()
 +    elif selection is not None:
 +        rows = org_rows = selection
-+        if quantization == "nvfp4":
-+            method = _PrefixNvfp4Method
++        use_prefix_method = quantization.weight == kNvfp4Static
      # Online methods take their output dtype from the default dtype, which is
      # only the model dtype while the model itself is being built.
      dtype = lm_head.weight.dtype
@@ -726,16 +788,15 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
              lm_head.embedding_dim,
              params_dtype=dtype,
              org_num_embeddings=org_rows,
-             padding_size=lm_head.padding_size,
+@@ -308,13 +371,16 @@ def _quantize_copy(
              prefix=lm_head.prefix,
              disable_tp=lm_head.disable_tp,
--            quant_method=_LM_HEAD_METHODS[quantization](),
-+            quant_method=method(),
+             quant_config=lm_head_quant_config(quantization),
++            quant_method=_PrefixNvfp4Method() if use_prefix_method else None,
          )
 -    # Never loaded: a new param sharing the source storage, never a copy of
 -    # it, unless only some rows are kept.
-+    # Never loaded: a new param sharing the source storage (its first rows,
-+    # with selection), never a copy of it.
++    # Share the source storage for a prefix and gather explicitly mapped rows.
      weight = lm_head.weight.data
 -    if token_ids is not None:
 -        weight = weight.new_zeros(head.weight.shape)
@@ -746,38 +807,31 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 +        weight = weight[: head.weight.shape[0]]
 +    if weight.shape[0] < head.weight.shape[0]:
 +        weight = F.pad(weight, (0, 0, 0, head.weight.shape[0] - weight.shape[0]))
-     head.weight = torch.nn.Parameter(weight, requires_grad=False)
-     head.quant_method.process_weights_after_loading(head)
-     # The copy is never loaded. The online loader wrapper captures the layer,
-@@ -283,17 +349,20 @@ def _quantize_copy(
-     return head
- 
- 
--# Each quantized copy maps to the head and rows it is derived from. Weak keys,
--# and no module attribute, so the copy never owns the source as a submodule.
--_SOURCES: WeakKeyDictionary[
--    Module, tuple[VocabParallelEmbedding, str, torch.Tensor | None]
--] = WeakKeyDictionary()
-+# Each quantized copy maps to the head and row count it is derived from. Weak
-+# keys, and no module attribute, so the copy never owns the source as a
-+# submodule.
-+_SOURCES: WeakKeyDictionary[Module, tuple[VocabParallelEmbedding, str, int | torch.Tensor | None]] = (
-+    WeakKeyDictionary()
-+)
+     head.weight = ModelWeightParameter(
+         data=weight,
+         input_dim=1,
+@@ -333,14 +399,16 @@ def _quantize_copy(
+ # Each quantized copy maps to the head and rows it is derived from. Weak keys,
+ # and no module attribute, so the copy never owns the source as a submodule.
+ _SOURCES: WeakKeyDictionary[
+-    Module, tuple[VocabParallelEmbedding, QuantSpec, torch.Tensor | None]
++    Module, tuple[VocabParallelEmbedding, QuantSpec, int | torch.Tensor | None]
+ ] = WeakKeyDictionary()
  
  
  def quantized_lm_head_copy(
      lm_head: VocabParallelEmbedding,
-     quantization: Literal["fp8", "nvfp4"],
+-    quantization: QuantSpec,
++    quantization: QuantSpec | str,
      token_ids: torch.Tensor | None = None,
 +    *,
 +    num_rows: int | None = None,
  ) -> ParallelLMHead:
      """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
  
-@@ -303,14 +372,17 @@ def quantized_lm_head_copy(
-     unchanged and no bf16 copy of its weight is made. The copy is derived state:
-     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+@@ -348,14 +416,22 @@ def quantized_lm_head_copy(
+     is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
+     changes.
  
 -    With `token_ids` (tensor parallel size 1 only), the copy holds just those
 -    rows of `lm_head`, in that order, padded like any lm_head.
@@ -787,6 +841,11 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 -    head = _quantize_copy(lm_head, quantization, token_ids)
 +    if token_ids is not None and num_rows is not None:
 +        raise ValueError("Specify token_ids or num_rows.")
++    if isinstance(quantization, str):
++        aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
++        spec = QuantizationConfigArgs(lm_head=aliases[quantization]).lm_head
++        assert spec is not None
++        quantization = spec
 +    selection = token_ids if token_ids is not None else num_rows
 +    head = _quantize_copy(lm_head, quantization, selection)
      # Keep it out of layerwise reload, which would re-run
@@ -795,9 +854,9 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
 -    _SOURCES[head] = (lm_head, quantization, token_ids)
 +    _SOURCES[head] = (lm_head, quantization, selection)
      logger.info(
-         "Quantized a %s copy of the lm_head (%d x %d per rank).",
-         quantization,
-@@ -320,20 +392,39 @@ def quantized_lm_head_copy(
+         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
+         head.output_size_per_partition,
+@@ -366,20 +442,39 @@ def quantized_lm_head_copy(
      return head
  
  
@@ -845,7 +904,7 @@ index fbe4c2001df22aafbf74b2b922ee81f83bc399ed..fe6743147f5b8227d6d678a1067026fa
  
  
  # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.
-@@ -350,7 +441,6 @@ def share_source_lm_heads(model: Module) -> None:
+@@ -396,7 +491,6 @@ def share_source_lm_heads(model: Module) -> None:
          (module, name, child)
          for module in model.modules()
          for name, child in module.named_children()
@@ -868,7 +927,7 @@ index 8cdc5705e72fdb7fe1bd9a17793e6dba4ace5345..0a532d9391b0ff1abfa7c4f33555d019
  
          self.make_empty_intermediate_tensors = (
 diff --git a/vllm/models/qwen3_5/nvidia/mtp.py b/vllm/models/qwen3_5/nvidia/mtp.py
-index 9a9618ff2c20c04d8690d5853e5460654025afd3..1eeb910df014734598d57b10091623b89c587bd5 100644
+index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca79fb3d0e0 100644
 --- a/vllm/models/qwen3_5/nvidia/mtp.py
 +++ b/vllm/models/qwen3_5/nvidia/mtp.py
 @@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
@@ -876,10 +935,10 @@ index 9a9618ff2c20c04d8690d5853e5460654025afd3..1eeb910df014734598d57b10091623b8
  from vllm.distributed import tensor_model_parallel_all_gather
  from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
 +from vllm.model_executor.layers.draft_vocab import DraftVocab
- from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-     fused_allreduce_gemma_rms_norm,
- )
-@@ -187,6 +188,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+ from vllm.model_executor.layers.linear import ColumnParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -188,6 +189,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
              self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -893,7 +952,7 @@ index 9a9618ff2c20c04d8690d5853e5460654025afd3..1eeb910df014734598d57b10091623b8
  
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
-@@ -242,7 +250,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -243,7 +251,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          hidden_states: torch.Tensor,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | None:
@@ -902,7 +961,7 @@ index 9a9618ff2c20c04d8690d5853e5460654025afd3..1eeb910df014734598d57b10091623b8
  
      def get_top_tokens(
          self,
-@@ -269,7 +277,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -270,7 +278,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                  yield name, weight
  
          loader = AutoWeightsLoader(self)

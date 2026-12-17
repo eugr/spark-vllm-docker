@@ -2,17 +2,17 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: b5d69c85348dc273579da3d71302077375315d24
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: b052dcda175ed3cd9c912dce9ee367c4a54db757
+Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a87630212 100644
+index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..66a68f95748e306056fffd3023e700b248e62baa 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -239,6 +239,36 @@ steps:
-       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
-       - pytest -v -s tests/models/test_dsv4_mono_decode.py
+@@ -259,6 +259,36 @@ steps:
+       - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+       - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
  
 +- label: ":nvidia: (H100) Dory2.0 inference"
 +  key: dory2-inference
@@ -47,7 +47,7 @@ index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -665,6 +695,8 @@ steps:
+@@ -796,6 +826,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
@@ -56,7 +56,7 @@ index 87c3cdc01ec856f6be17ea2ca8c14d5670ad4231..8447571e54e770da48582815c36cee5a
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -703,6 +735,8 @@ steps:
+@@ -841,6 +873,8 @@ steps:
        tests/models/test_dspark_mla.py
        tests/models/transformers/test_layer_registry.py
        tests/models/test_dory.py
@@ -4296,10 +4296,10 @@ index 6304fd092f31bbfcc6bfd007053be47b43437235..6c264d18f78002aeba240d6a99931460
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index d66f864e2a617c31ed25453580a1e4dbe22fcac6..0909bf887fefe1d3c38aadd5d7d18f9964847fcd 100644
+index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca488528f46 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
-@@ -652,6 +652,10 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -682,6 +682,10 @@ class ModelCudaGraphManager(CudaGraphManager):
              varlen_decode=varlen_decode,
              ubatch_runner=ubatch_runner,
          )
@@ -4309,8 +4309,8 @@ index d66f864e2a617c31ed25453580a1e4dbe22fcac6..0909bf887fefe1d3c38aadd5d7d18f99
 +        ] = {}
          self.hidden_states: torch.Tensor | None = None
          self.aux_hidden_states: list[torch.Tensor] = []
-         self.use_aux_hidden_state_outputs = False
-@@ -662,6 +666,13 @@ class ModelCudaGraphManager(CudaGraphManager):
+         # Outputs of the FULL graphs that return their own tensors (see
+@@ -697,6 +701,13 @@ class ModelCudaGraphManager(CudaGraphManager):
              BatchExecutionDescriptor, dict[str, int]
          ] = {}
  
@@ -4324,15 +4324,15 @@ index d66f864e2a617c31ed25453580a1e4dbe22fcac6..0909bf887fefe1d3c38aadd5d7d18f99
      def capture(
          self,
          model: nn.Module,
-@@ -677,6 +688,7 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -713,6 +724,7 @@ class ModelCudaGraphManager(CudaGraphManager):
          pp_handler: "PPHandler | None" = None,
      ) -> None:
          """Capture CUDA graphs for model forward pass."""
 +        self.model_state = model_state
          self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+         own_outputs = model_state.full_graph_returns_outputs()
          if self.use_breakable_cg:
-             self.init_breakable_cg_runner(model)
-@@ -870,12 +882,22 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -916,12 +928,22 @@ class ModelCudaGraphManager(CudaGraphManager):
  
              return forward_fn
  
@@ -4356,7 +4356,7 @@ index d66f864e2a617c31ed25453580a1e4dbe22fcac6..0909bf887fefe1d3c38aadd5d7d18f99
          super().run_fullgraph(desc)
          if not self.is_last_pp_rank:
              assert self.intermediate_tensors is not None
-@@ -1101,6 +1123,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
+@@ -1154,6 +1176,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
              # they share the global pool at runtime, so the overlap is not
              # double-counted.
              num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))

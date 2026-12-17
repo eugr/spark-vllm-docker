@@ -1857,6 +1857,27 @@ Using a different username:
 ./build-and-copy.sh --rebuild-vllm
 ```
 
+**Dynamic expert offload**
+
+The regular upstream source build above includes the
+[dynamic expert offload patch](docker/patches/qwen3.8/README.md#dynamic-expert-offload)
+in the vLLM wheel. Existing images and wheels need a rebuild to pick it up.
+The B12X fork skips this series. Offload stays disabled by default.
+
+For a compatible single-GPU MoE model, add these options to `vllm serve`.
+The example assigns 8 GiB to host-backed expert weights and uses recent
+expert activity to decide which weights stay on the GPU.
+
+```bash
+--cpu-offload-gb 8 --cpu-offload-per-expert \
+--enable-expert-parallel --enable-eplb \
+--eplb-config '{"policy":"incremental","tier_policy":"lfru","communicator":"torch_gloo","window_size":16,"step_interval":4,"max_moves_per_rank":2}'
+```
+
+CUDA requires host NUMA virtual memory support and compatible NVFP4 or MXFP4
+expert layouts. On Spark, CPU and GPU allocations share physical memory.
+Adjust the budget for the model and leave room for KV cache and staging buffers.
+
 **Force rebuild FlashInfer from source (skips prebuilt wheel download):**
 
 ```bash

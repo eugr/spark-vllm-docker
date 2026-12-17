@@ -3,7 +3,7 @@
 
 import ast
 import bisect
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import functools
 import os
@@ -249,6 +249,86 @@ class PatchSeriesTests(unittest.TestCase):
         # Preserve the new model imports and BF16-indexer regression verbatim.
         self.assertEqual(ast.dump(before), ast.dump(after))
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_expert_offload_registers_incremental_alongside_existing_policies(self):
+        patch_name = "24-dynamic-expert-offload.patch"
+        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
+        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
+        _, updated = self.apply_upstream_excerpt(
+            patch_name, "vllm/distributed/eplb/policy/__init__.py",
+            "eplb_policy_upstream.py",
+        )
+        registry = next(
+            node.value for node in ast.parse(updated).body
+            if isinstance(node, ast.AnnAssign) and node.target.id == "EPLB_POLICIES"
+        )
+        self.assertEqual(
+            {key.value: value.id for key, value in zip(registry.keys, registry.values)},
+            {"default": "DefaultEplbPolicy", "lpt_2d": "Lpt2dEplbPolicy",
+             "incremental": "IncrementalEplbPolicy"},
+        )
+
+    def test_expert_offload_selects_hot_slots_within_migration_budget(self):
+        try:
+            import numpy as np
+            import torch
+        except ImportError:
+            self.skipTest("CPU tensor checks require torch and numpy")
+        path = "vllm/distributed/eplb/expert_weights.py"
+        patch_file = PROJECT / "docker/patches/qwen3.8/vllm/24-dynamic-expert-offload.patch"
+        self.git("apply", "--include=" + path, str(patch_file))
+        namespace = {}
+        exec((self.source / path).read_text(), namespace)
+        placement = np.array([[0, 1, 2], [0, 1, 2]])
+        # Only one exchange fits. The second layer has the larger gain per byte.
+        result = namespace["order_slots_by_tier"](
+            placement, np.array([[1, 5, 2], [1, 2, 9]]), fast_slots=[1, 1],
+            num_ranks=1, hysteresis=1.1, previous=placement,
+            max_changed_per_rank=2, row_bytes=[8, 8], max_migration_bytes=16,
+        )
+        self.assertEqual(result.tolist(), [[0, 1, 2], [2, 1, 0]])
+        self.assertEqual(placement.tolist(), [[0, 1, 2], [0, 1, 2]])
+
+    def test_qwen4_draft_requires_the_trained_hidden_state_source(self):
+        patch_name = "25-pr72364.patch"
+        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
+        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
+        _, updated = self.apply_upstream_excerpt(
+            patch_name, "vllm/models/qwen4_exp/common/hyperconnection.py",
+            "qwen4_hyperconnection_upstream.py",
+        )
+        namespace = {}
+        exec("from __future__ import annotations\n" + updated, namespace)
+        resolve = namespace["resolve_aux_hidden_state_source"]
+        for method in ("dspark", "dflash"):
+            hf = SimpleNamespace()
+            spec = SimpleNamespace(
+                method=method, draft_model_config=SimpleNamespace(hf_config=hf),
+            )
+            with self.assertRaisesRegex(ValueError, "aux_hidden_state"):
+                resolve(spec)
+            for source in ("hc_mean", "hc_mix"):
+                hf.aux_hidden_state = source
+                self.assertEqual(resolve(spec), source)
+            hf.aux_hidden_state = "unknown"
+            with self.assertRaisesRegex(ValueError, "aux_hidden_state"):
+                resolve(spec)
+        self.assertEqual(resolve(None), "hc_mean")
+        self.assertEqual(resolve(SimpleNamespace(method="mtp")), "hc_mean")
+
+    def test_qwen4_small_m_uses_cutlass_utils_allocator(self):
+        patch_name = "26-pr73744.patch"
+        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
+        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
+        upstream, updated = self.apply_upstream_excerpt(
+            patch_name,
+            "vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py",
+            "qwen4_small_m_upstream.py",
+        )
+        self.assertEqual(updated.count("cutlass.utils.SmemAllocator()"), 1)
+        self.assertEqual(updated, upstream.replace(
+            "cutlass.memory.SmemAllocator()", "cutlass.utils.SmemAllocator()",
+        ))
 
     def test_adaptive_mtp_preserves_upstream_module_and_prefix_cache_tests(self):
         upstream, updated = self.apply_upstream_excerpt(
@@ -686,7 +766,10 @@ class PatchSeriesTests(unittest.TestCase):
         runner.req_states = SimpleNamespace(
             draft_tokens=torch.tensor([[1, 2, 3, 4], [5, 6, -1, -1]]),
         )
-        runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
+        runner.draft_early_exit = None
+        runner.model_state = SimpleNamespace(
+            num_new_sampled_tokens_per_step=1, take_draft_counts=lambda batch: None,
+        )
         batch = SimpleNamespace(
             idx_mapping=torch.tensor([1, 0]), idx_mapping_np=np.array([1, 0]),
             cu_num_logits=torch.tensor([0, 2, 4]),
@@ -834,7 +917,12 @@ class PatchSeriesTests(unittest.TestCase):
             def __exit__(self, *args):
                 events.append("tracked")
 
+        def load_model(*, weights_allocation_context, runtime_allocation_context, **kwargs):
+            with weights_allocation_context:
+                events.append("load")
+
         namespace = {
+            "contextmanager": contextmanager,
             "envs": SimpleNamespace(VLLM_TRIM_HOST_HEAP_AFTER_LOAD=True),
             "set_current_vllm_config": lambda config: nullcontext(),
             "_MAX_SPLIT_SIZE_MB": 20,
@@ -853,8 +941,9 @@ class PatchSeriesTests(unittest.TestCase):
                     events.clear()
                     namespace["envs"].VLLM_TRIM_HOST_HEAP_AFTER_LOAD = enabled
                     worker = namespace["Worker"]()
+                    worker._pp_transport = object()
                     worker.vllm_config = SimpleNamespace(
-                        weight_transfer_config=None,
+                        weight_transfer_config=None, model_share_config=None,
                         load_config=SimpleNamespace(release_weight_page_cache=True),
                     )
                     worker._maybe_get_memory_pool_context = lambda **kw: nullcontext()
@@ -862,9 +951,7 @@ class PatchSeriesTests(unittest.TestCase):
                     worker._external_weight_charges = SimpleNamespace(
                         track=Tracking, fallback_bytes=fallback,
                     )
-                    worker.model_runner = SimpleNamespace(
-                        load_model=lambda **kw: events.append("load"),
-                    )
+                    worker.model_runner = SimpleNamespace(load_model=load_model)
                     worker._resolve_requested_memory = Mock(
                         side_effect=lambda: events.append("budget") or 42,
                     )
@@ -1484,6 +1571,7 @@ class PatchSeriesTests(unittest.TestCase):
                 with self.subTest(fused=fused, adaptive=stop is not None, depth=depth):
                     speculator = namespace["AutoRegressiveSpeculator"]()
                     events = []
+                    speculator.early_exit = None
                     speculator.dp_size, speculator.dp_rank = 2, 1
                     speculator.vllm_config = SimpleNamespace(parallel_config=object())
                     sync = SimpleNamespace(num_tokens_across_dp=object())
