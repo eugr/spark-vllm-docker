@@ -56,10 +56,7 @@ The vLLM order is:
 18. [#72364](https://github.com/vllm-project/vllm/pull/72364) enables
     [DSpark and DFlash for Qwen4Exp](#qwen4exp-speculative-decoding) with
     auxiliary hidden states from the HyperConnection layers.
-19. [#73744](https://github.com/vllm-project/vllm/pull/73744) uses
-    `cutlass.utils.SmemAllocator` in the NVIDIA Qwen4Exp small-M kernel for
-    compatibility with the image's CUTLASS DSL 4.7.0 pin.
-20. [#75379](https://github.com/vllm-project/vllm/pull/75379) registers
+19. [#75379](https://github.com/vllm-project/vllm/pull/75379) registers
     NVIDIA Mistral Large 4's local routed layers with EPLB. It skips the
     dense prefix and pipeline placeholders and refreshes expert maps when
     the physical expert count changes.
@@ -116,11 +113,14 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+CUTLASS DSL 4.8.0 provides `cutlass.memory.SmemAllocator` for the upstream
+Qwen4Exp small-M kernel, so the allocator workaround from
+[#73744](https://github.com/vllm-project/vllm/pull/73744) is retired.
+`25-qwen4-aux-hidden-state.patch` retains the trained-state selection,
+extraction support, tests and docs.
+
 The regular FlashInfer series applies to
-`75e3017d5bb042077e4bf4f2503d5fb52df52a1e`. At head
-`14479702377cdc70ffa9b129bd990272b19c6e09`, #73744 carries only the
-allocator change. `25-qwen4-aux-hidden-state.patch` retains the previous
-integration’s trained-state selection, extraction support, tests and docs.
+`75e3017d5bb042077e4bf4f2503d5fb52df52a1e`.
 
 The complete series through patch 27 applies to vLLM
 `254f5daec0b76f223d4e2af103099841103c4380`. Patch 27 keeps the expert

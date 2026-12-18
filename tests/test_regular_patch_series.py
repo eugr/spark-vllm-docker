@@ -342,20 +342,6 @@ class PatchSeriesTests(unittest.TestCase):
         self.assertEqual(resolve(None), "hc_mean")
         self.assertEqual(resolve(SimpleNamespace(method="mtp", uses_aux_hidden_states=False)), "hc_mean")
 
-    def test_qwen4_small_m_uses_cutlass_utils_allocator(self):
-        patch_name = "26-pr73744.patch"
-        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
-        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
-        upstream, updated = self.apply_upstream_excerpt(
-            patch_name,
-            "vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py",
-            "qwen4_small_m_upstream.py",
-        )
-        self.assertEqual(updated.count("cutlass.utils.SmemAllocator()"), 1)
-        self.assertEqual(updated, upstream.replace(
-            "cutlass.memory.SmemAllocator()", "cutlass.utils.SmemAllocator()",
-        ))
-
     def test_mistral_large4_registers_only_local_routed_layers_for_eplb(self):
         patch_name = "27-pr75379.patch"
         series = PROJECT / "docker/patches/qwen3.8/vllm/series"

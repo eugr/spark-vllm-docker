@@ -342,6 +342,11 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-18
+
+Regular and B12X builds now use CUTLASS DSL 4.8.0, matching vLLM and
+FlashInfer. Qwen4 uses the upstream shared-memory allocator during JIT warmup.
+
 ### 2026-12-04
 
 Added a [Qwen4-35B-A3B NVFP4 recipe](recipes/qwen4-35b-nvfp4.yaml) for single DGX

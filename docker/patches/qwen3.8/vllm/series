@@ -23,5 +23,5 @@
 24-dynamic-expert-offload.patch
 25-pr72364.patch
 25-qwen4-aux-hidden-state.patch
-26-pr73744.patch
+# CUTLASS DSL 4.8.0 supports Qwen4's upstream cutlass.memory.SmemAllocator.
 27-pr75379.patch

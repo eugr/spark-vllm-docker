@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pin CUTLASS DSL requirements in checked-out source metadata.
 
-The regular and B12X vLLM refs currently carry older exact pins.  Keep their
-wheel metadata aligned with the CUTLASS DSL version installed by this image.
+Keep wheel metadata aligned with the image when building vLLM refs that
+declare a different exact version.
 """
 
 from __future__ import annotations

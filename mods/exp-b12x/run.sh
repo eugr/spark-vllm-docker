@@ -26,25 +26,26 @@ fi
 
 
 # ---------------------------------------------------------------
-# 1. Preserve the image-wide nvidia-cutlass-dsl 4.7.0 pin.
+# 1. Preserve the image-wide nvidia-cutlass-dsl pin.
 #    The frontend and all CUDA 13 companion libraries must match.
 # ---------------------------------------------------------------
+CUTLASS_DSL_VERSION="4.8.0"
 DSL_VER=$(pip show nvidia-cutlass-dsl 2>/dev/null | grep '^Version:' | awk '{print $2}' || true)
 LIBS_BASE_VER=$(pip show nvidia-cutlass-dsl-libs-base 2>/dev/null | grep '^Version:' | awk '{print $2}' || true)
 LIBS_CORE_VER=$(pip show nvidia-cutlass-dsl-libs-core 2>/dev/null | grep '^Version:' | awk '{print $2}' || true)
 LIBS_CU13_VER=$(pip show nvidia-cutlass-dsl-libs-cu13 2>/dev/null | grep '^Version:' | awk '{print $2}' || true)
-if [ "$DSL_VER" != "4.7.0" ] || [ "$LIBS_BASE_VER" != "4.7.0" ] || \
-   [ "$LIBS_CORE_VER" != "4.7.0" ] || [ "$LIBS_CU13_VER" != "4.7.0" ]; then
-    echo "[b12x] Pinning nvidia-cutlass-dsl and CUDA 13 companion libs to 4.7.0"
+if [ "$DSL_VER" != "$CUTLASS_DSL_VERSION" ] || [ "$LIBS_BASE_VER" != "$CUTLASS_DSL_VERSION" ] || \
+   [ "$LIBS_CORE_VER" != "$CUTLASS_DSL_VERSION" ] || [ "$LIBS_CU13_VER" != "$CUTLASS_DSL_VERSION" ]; then
+    echo "[b12x] Pinning nvidia-cutlass-dsl and CUDA 13 companion libs to $CUTLASS_DSL_VERSION"
     echo "[b12x]   current: dsl=${DSL_VER:-none} libs-base=${LIBS_BASE_VER:-none} libs-core=${LIBS_CORE_VER:-none} libs-cu13=${LIBS_CU13_VER:-none}"
     uv pip install \
-        'nvidia-cutlass-dsl[cu13]==4.7.0' \
-        nvidia-cutlass-dsl-libs-base==4.7.0 \
-        nvidia-cutlass-dsl-libs-core==4.7.0 \
-        nvidia-cutlass-dsl-libs-cu13==4.7.0 \
+        "nvidia-cutlass-dsl[cu13]==$CUTLASS_DSL_VERSION" \
+        "nvidia-cutlass-dsl-libs-base==$CUTLASS_DSL_VERSION" \
+        "nvidia-cutlass-dsl-libs-core==$CUTLASS_DSL_VERSION" \
+        "nvidia-cutlass-dsl-libs-cu13==$CUTLASS_DSL_VERSION" \
         -q 2>/dev/null || echo "[b12x] WARNING: cutlass-dsl pin install returned non-zero"
 else
-    echo "[b12x] nvidia-cutlass-dsl + libs already at 4.7.0"
+    echo "[b12x] nvidia-cutlass-dsl + libs already at $CUTLASS_DSL_VERSION"
 fi
 
 # ---------------------------------------------------------------

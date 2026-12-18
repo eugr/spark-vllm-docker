@@ -1117,7 +1117,7 @@ test_exp_b12x_rebuild_vllm_uses_preset_source_build() {
     setup_fixture
     run_build --exp-b12x --rebuild-vllm || fail "--exp-b12x --rebuild-vllm run failed"
     assert_log_not_contains '^docker pull eugr/spark-vllm-b12x:latest$'
-    assert_log_contains '^docker build --target vllm-export .*--build-arg TORCH_CUDA_ARCH_LIST=12.1a --build-arg FLASHINFER_CUDA_ARCH_LIST=12.1a .*--build-arg TORCH_VERSION=2.13.0 --build-arg TORCHVISION_VERSION=0.28.0 --build-arg TORCHAUDIO_VERSION=2.11.0 --build-arg CUTLASS_DSL_VERSION=4.7.0 .*--build-arg VLLM_REF=dev/karmic-kraken --build-arg VLLM_REPO=https://github.com/local-inference-lab/vllm --build-arg VLLM_APPLY_PRESET_PRS=0 .*--build-arg VLLM_PRESERVE_SM12X_TARGET=1 --build-arg VLLM_PATCH_B12X_C128A_ALIGNMENT=1'
+    assert_log_contains '^docker build --target vllm-export .*--build-arg TORCH_CUDA_ARCH_LIST=12.1a --build-arg FLASHINFER_CUDA_ARCH_LIST=12.1a .*--build-arg TORCH_VERSION=2.13.0 --build-arg TORCHVISION_VERSION=0.28.0 --build-arg TORCHAUDIO_VERSION=2.11.0 --build-arg CUTLASS_DSL_VERSION=4.8.0 .*--build-arg VLLM_REF=dev/karmic-kraken --build-arg VLLM_REPO=https://github.com/local-inference-lab/vllm --build-arg VLLM_APPLY_PRESET_PRS=0 .*--build-arg VLLM_PRESERVE_SM12X_TARGET=1 --build-arg VLLM_PATCH_B12X_C128A_ALIGNMENT=1'
     assert_log_contains '^docker build --target flashinfer-export .*--build-arg FLASHINFER_REF=9873d7a33f91aeb14c83286552e1f3d84efa2c2e --build-arg FLASHINFER_REPO=https://github.com/local-inference-lab/flashinfer.git --build-arg FLASHINFER_BUILD_CUBIN=0 --build-arg FLASHINFER_BUILD_JIT_CACHE=0 '
     assert_log_contains '^docker build -t vllm-node-b12x .*--build-context flashinfer_wheels=\./\.wheel-cache/flashinfer/b12x --build-context vllm_wheels=\./\.wheel-cache/vllm/b12x '
     assert_log_not_contains 'B12X_(FROM_PYPI|REPO|REF|CACHEBUST)='
@@ -1778,18 +1778,21 @@ test_dockerfile_uses_configurable_torch_versions() {
     pass "Dockerfile uses configurable Torch package versions in build and runner stages"
 }
 
-test_dockerfile_pins_cutlass_dsl_47_everywhere() {
+test_dockerfile_pins_cutlass_dsl_everywhere() {
     for expected in \
-        'ARG CUTLASS_DSL_VERSION=4.7.0' \
+        'ARG CUTLASS_DSL_VERSION=4.8.0' \
         '"nvidia-cutlass-dsl[cu13]==$CUTLASS_DSL_VERSION"' \
         'echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/wheel-override.txt' \
         'echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/torch-override.txt' \
         '"$CUTLASS_DSL_VERSION" --expected-count 1 requirements/cuda.txt'; do
         if ! grep -Fq -- "$expected" "$PROJECT_DIR/Dockerfile"; then
-            fail "Dockerfile is missing CUTLASS DSL 4.7 enforcement: $expected"
+            fail "Dockerfile is missing CUTLASS DSL 4.8 enforcement: $expected"
         fi
     done
-    pass "Dockerfile pins CUTLASS DSL 4.7 in regular and B12X builds"
+    if ! grep -Fxq 'CUTLASS_DSL_VERSION="4.8.0"' "$PROJECT_DIR/mods/exp-b12x/run.sh"; then
+        fail "The experimental B12X mod must preserve the image's CUTLASS DSL version"
+    fi
+    pass "Regular builds, B12X builds and the B12X mod use CUTLASS DSL 4.8"
 }
 
 test_dockerfile_uses_profiled_named_wheel_contexts() {
@@ -2132,7 +2135,7 @@ test_local_inference_lab_b12x_requires_torch_212
 test_dockerfile_custom_repo_bypasses_shared_cache
 test_dockerfile_accepts_local_vllm_context
 test_dockerfile_uses_configurable_torch_versions
-test_dockerfile_pins_cutlass_dsl_47_everywhere
+test_dockerfile_pins_cutlass_dsl_everywhere
 test_dockerfile_uses_profiled_named_wheel_contexts
 test_dockerfile_omits_standalone_b12x
 test_build_dependency_updates

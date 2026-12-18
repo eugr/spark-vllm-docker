@@ -7,7 +7,7 @@ ARG NCCL_NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"
 ARG TORCH_VERSION=2.14.0
 ARG TORCHVISION_VERSION=0.29.0
 ARG TORCHAUDIO_VERSION=2.11.0
-ARG CUTLASS_DSL_VERSION=4.7.0
+ARG CUTLASS_DSL_VERSION=4.8.0
 
 # Empty fallback for ordinary remote-source builds. A caller may override this
 # stage with --build-context vllm_source=/path/to/checkout.
@@ -818,8 +818,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 # PRE_TRANSFORMERS=1 is retained for manual legacy builds; build-and-copy.sh no longer sets it for --tf5.
 # FastAPI 0.137.0 adds _IncludedRouter entries that currently break
 # prometheus-fastapi-instrumentator route name lookup.
-# quack-kernels 0.6.4 still declares CUTLASS DSL 4.6.2, so this solve
-# deliberately overrides that transitive constraint with the image-wide pin.
+# Keep the runner on the same CUTLASS DSL as the build stages, including
+# when installing prebuilt wheels that declare an older version.
 RUN --mount=type=bind,from=flashinfer_wheels,target=/workspace/flashinfer-wheels \
     --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
