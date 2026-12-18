@@ -1,5 +1,13 @@
 # Qwen4 runtime mod
 
+> **Obsolete on current images.** Recent `vllm-node` builds already register
+> `Qwen4MoeForConditionalGeneration` and ship `vllm.parser.qwen4`,
+> `vllm.renderers.qwen4`, and the `qwen4` reasoning and tool-call adapters, so this
+> patch is redundant there. `run.sh` fails closed when `git apply --check` no longer
+> matches the installed package, which makes `launch-cluster.sh` abort before the model
+> loads. Use [recipes/qwen4-35b-nvfp4-nomod.yaml](../../recipes/qwen4-35b-nvfp4-nomod.yaml)
+> on those images.
+
 This mod adds Qwen4 checkpoint registration, native chat rendering, and
 reasoning and tool-call parsers to the standard `vllm-node` image. It uses
 the image's existing Qwen4 model, MTP implementation, and CUDA kernels.

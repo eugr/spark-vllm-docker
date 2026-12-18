@@ -1,0 +1,73 @@
+# Recipe: Qwen4-35B-A3B NVFP4 (dual-node cluster)
+# Fastest two-Spark configuration of the Qwen4-35B-A3B NVFP4 model: tensor
+# parallel 2 across the CX7 RoCE link, MTP speculative decoding, and the
+# throughput knobs documented in docs/QWEN4_CLUSTER.md.
+#
+# Uses the plain vllm-node image, not vllm-node-b12x: the B12X stack pins
+# nvidia-cutlass-dsl 4.7.0 at launch (mods/exp-b12x), which breaks the
+# qwen4_exp CuTe DSL kernels the Qwen4 HyperConnection needs, and its
+# b12x moe/linear/attention backends target models with dedicated B12X
+# kernels. The CuTe DSL bump mod is required on every node.
+
+recipe_version: "1"
+name: Qwen4-35B-A3B NVFP4 (Cluster)
+description: Fastest dual-Spark Qwen4 serving with vision, TP2 over CX7 RoCE
+model: local-inference-lab/Qwen4-35B-A3B-NVFP4
+container: vllm-node
+
+cluster_only: true
+
+mods:
+  - mods/fix-cutlass-dsl-memory
+
+defaults:
+  host: "0.0.0.0"
+  port: 8000
+  tensor_parallel: 2
+  # Benchmark-verified for the structurally identical Qwen3.6-35B-A3B-NVFP4 on
+  # two Sparks (docs/QWEN4_CLUSTER.md): on unified memory the headroom matters
+  # more than on a discrete GPU. Raise with --gpu-mem if profiling shows slack.
+  gpu_memory_utilization: 0.85
+  max_model_len: "auto"
+  # The sibling-model benchmark peaks at 128-256 concurrent sequences for A3B
+  # hybrid MoE once the SSM state is fp16; 128 is the conservative first-launch
+  # value for TP2 (GDN state per rank is halved). Try 256 if memory allows.
+  max_num_seqs: 128
+  max_num_batched_tokens: 8192
+  num_speculative_tokens: 3
+
+env:
+  VLLM_USE_RUST_FRONTEND: "0"
+  # The engine recommends this for the small-size_n Marlin kernels this
+  # checkpoint exercises (see the startup warning in the engine log).
+  VLLM_MARLIN_USE_ATOMIC_ADD: "1"
+  # CX7 RoCE tuning shared with the other multi-node Spark recipes
+  # (glm-5.3-flash, qwen3.8-flash-next-nvfp4-cluster).
+  VLLM_ENABLE_ROCE_ALLREDUCE: "1"
+  VLLM_ROCE_ALLREDUCE_MAX_SIZE: "2MB"
+  NCCL_BUFFSIZE: "1048576"
+  NCCL_MAX_CTAS: "8"
+
+command: |
+  vllm serve local-inference-lab/Qwen4-35B-A3B-NVFP4 \
+    --host {host} \
+    --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --load-format instanttensor \
+    --kv-cache-dtype fp8 \
+    --mamba-ssm-cache-dtype float16 \
+    --no-enable-flashinfer-autotune \
+    --trust-remote-code \
+    --tokenizer-mode qwen4 \
+    --reasoning-parser qwen4 \
+    --tool-call-parser qwen4 \
+    --enable-auto-tool-choice \
+    --enable-prefix-caching \
+    --async-scheduling \
+    --mm-encoder-tp-mode data \
+    --compilation-config '{{"cudagraph_mode":"FULL_AND_PIECEWISE"}}' \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":{num_speculative_tokens}}}'
