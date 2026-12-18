@@ -1,7 +1,7 @@
 Subject: [PATCH] Flash Next B12X checkpoint loading in the regular lane
 
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: 956def4013b0de4a83f2075b11287d35a3119870
 
 Apply after 16-flash-next-fp4.patch.
 Reference: local-inference-lab/vllm
@@ -1078,21 +1078,3 @@ index 7c6d435bf5e379f4ce1fb493163385752fc38a22..ae6e4ea71853d3ace12a6dfabc6fe2f8
  
  
  def _extent(t: torch.Tensor) -> int:
-diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index be89a8c29b0b99cb951b27b92bcaa9551c1d0ed5..cf16cff675b361b09769682f1682b00dac67c8ad 100644
---- a/vllm/models/qwen4_exp/nvidia/mtp.py
-+++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -506,6 +506,13 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-         )
-         return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
- 
-+    @staticmethod
-+    def is_unused_checkpoint_weight(name: str) -> bool:
-+        remapped = _remap_mtp_weight_name(name)
-+        return remapped is None or remapped.startswith(
-+            ("lm_head.", "model.embed_tokens.")
-+        )
-+
-     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-         def remap_weight_names():
-             for name, weight in weights:

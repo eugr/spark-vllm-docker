@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #54614] [Kernel] Dynamic NVFP4 W4A4/W4A16 selection with sh
 Upstream-PR: https://github.com/vllm-project/vllm/pull/54614
 Upstream-Commit: 5feaedcf9b4fa18d9e0b817153d681bededdd4d9
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
+Refresh-Base: 956def4013b0de4a83f2075b11287d35a3119870
 
 Preserve upstream's removal of the batch-invariant W4A16 test and its imports.
 Keep DeepSeek indexer autotuning alongside dynamic NVFP4 logits warmup.
@@ -767,13 +767,13 @@ index ba069dbad1767a29caebb9fa818b1f2e59852f7e..57fd844ec86701d4ff5d309835056a6f
 +    if not supported:
 +        assert "flashinfer_cutlass" in reason
 diff --git a/tests/model_executor/test_flashinfer_autotune_warmup.py b/tests/model_executor/test_flashinfer_autotune_warmup.py
-index 6909164e7e8f6b1739fab9e85f4a71e364efcb17..0ed94948a8c50b03bed5463c442ef9aa218af998 100644
+index 80f2ee6915a7518d0b9fd330433771cf4887f7ad..db29e5d2f3d030da968d57d83d8bf3e260d942b2 100644
 --- a/tests/model_executor/test_flashinfer_autotune_warmup.py
 +++ b/tests/model_executor/test_flashinfer_autotune_warmup.py
-@@ -176,11 +176,12 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
+@@ -174,11 +174,12 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
      return moe
-
-
+ 
+ 
 -def _make_runner(modules, *, max_tokens: int = 8192):
 +def _make_runner(modules, *, max_tokens: int = 8192, linear_backend: str = "auto"):
      """Create a runner carrying only the state used by FlashInfer warmup."""
@@ -784,12 +784,10 @@ index 6909164e7e8f6b1739fab9e85f4a71e364efcb17..0ed94948a8c50b03bed5463c442ef9aa
              model_config=None,
              attention_config=SimpleNamespace(hisparse_config=None),
              parallel_config=SimpleNamespace(
-@@ -893,3 +894,71 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
-     elastic_a = config(**elastic, use_async=False)
-     elastic_b = config(**elastic, use_async=False, step_interval=9999)
+@@ -904,6 +905,74 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
      assert key(elastic_a) == key(elastic_b)
-+
-+
+ 
+ 
 +@pytest.mark.parametrize(
 +    "linear_cutoff,silu_cutoff,max_tokens,expected",
 +    [
@@ -856,6 +854,11 @@ index 6909164e7e8f6b1739fab9e85f4a71e364efcb17..0ed94948a8c50b03bed5463c442ef9aa
 +        "logits_buckets": (1, 2, 4, 8, 16),
 +    }
 +    assert not active_buckets
++
++
+ def _autotune_model_config(model_dir: Path, model_family: str, **model_kwargs):
+     from transformers import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+ 
 diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
 index 48a29477..86adf53e 100644
 --- a/vllm/config/kernel.py

@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 254f5daec0b76f223d4e2af103099841103c4380
+Refresh-Base: 956def4013b0de4a83f2075b11287d35a3119870
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
@@ -4911,7 +4911,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca4
              return max(measured - sum(mem_samples) + full_estimate, 0)
          finally:
 diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
-index fbff84e970e8f279d2086009e611ea00a53eb995..24c1439d4d0f5a9b891d7312c588d2497cc80b18 100644
+index a60d5a21c4abdb35b70540f22c279fcc49220313..e8e056cc42c15b6937e23a5ab828b67d98305116 100644
 --- a/vllm/v1/worker/gpu/model_states/interface.py
 +++ b/vllm/v1/worker/gpu/model_states/interface.py
 @@ -1,6 +1,7 @@
@@ -4919,10 +4919,10 @@ index fbff84e970e8f279d2086009e611ea00a53eb995..24c1439d4d0f5a9b891d7312c588d249
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  from abc import ABC, abstractmethod
 +from collections.abc import Hashable
+ from contextlib import nullcontext
  from typing import Any, ClassVar, cast
  
- import torch
-@@ -40,6 +41,12 @@ class ModelSpecificAttnMetadata:
+@@ -42,6 +43,12 @@ class ModelSpecificAttnMetadata:
  
  
  class ModelState(ABC):
