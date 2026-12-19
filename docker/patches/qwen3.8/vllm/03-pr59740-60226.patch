@@ -6,7 +6,7 @@ Upstream-Commit: 8056937db4e2266f3ef9cfb99c6a98e843f652f3
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: b3e873624f0665299a3f901a8df38ad40e10ad8d
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: db6f004d7f6b3438aae17f4b006af7d11aa0d8e3
 
 Combine the latest sparse draft API with #60226 checkpoint-quantized heads.
 Use draft_lm_head_quantization, a fixed rank-256 scorer and TP=1 validation.
@@ -20,22 +20,22 @@ The lm_head.py hunks use shared context so new upstream quantization and
 padding helpers alongside _quantize_copy survive the patch.
 
 diff --git a/.buildkite/test_areas/spec_decode.yaml b/.buildkite/test_areas/spec_decode.yaml
-index 7f9a265d66a5..79ce0df52cb9 100644
+index a375efb93df30672c526907ba15d844b28ac02df..9e6aa8853df987c1e25f35979d5731eda2fe90c8 100644
 --- a/.buildkite/test_areas/spec_decode.yaml
 +++ b/.buildkite/test_areas/spec_decode.yaml
-@@ -170,6 +170,7 @@ steps:
-   source_file_dependencies:
-     - vllm/v1/spec_decode/
+@@ -161,6 +161,7 @@ steps:
+     - vllm/v1/metrics/spec_decode.py
+     - vllm/config/speculative.py
      - vllm/v1/worker/gpu/spec_decode/
 +    - vllm/model_executor/layers/draft_vocab.py
      - vllm/v1/attention/backends/
      - vllm/transformers_utils/configs/speculators/
      - tests/v1/e2e/spec_decode/
 diff --git a/docs/features/speculative_decoding/README.md b/docs/features/speculative_decoding/README.md
-index ddc4997ccc27..2302b4cb2152 100644
+index 7ca649de11c33622dad7e0cea8c76cdff47e44d4..3a927a29f073f9b5700aea5239bde63c2e0ddd3a 100644
 --- a/docs/features/speculative_decoding/README.md
 +++ b/docs/features/speculative_decoding/README.md
-@@ -181,6 +181,7 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
+@@ -205,6 +205,7 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
  | `fly_window_size` | `integer >= 1` | `min(6, num_speculative_tokens - 1)` | Number of subsequent native acceptance decisions checked by FLy. FLy requires at least two speculative tokens, and the window must be smaller than `num_speculative_tokens`. With `synthetic`, runs FLy's entropy computation without deferring rejections (see [FLy](fly.md#measuring-fly-cost-with-synthetic-acceptance)). |
  | `fly_entropy_threshold` | `float >= 0` | `0.3` | Minimum normalized top-k entropy, in `[0, 1]`, required for FLy to defer a native rejection. |
  | `fly_entropy_top_k` | `integer >= 1` | `3` | Number of largest processed target scores renormalized for FLy's entropy gate, capped at the vocabulary size. |
@@ -44,7 +44,7 @@ index ddc4997ccc27..2302b4cb2152 100644
  For an EPLB-backed MoE draft, set its redundant expert count with
  `eplb_config.draft_num_redundant_experts` in addition to configuring
 diff --git a/docs/features/speculative_decoding/mtp.md b/docs/features/speculative_decoding/mtp.md
-index 34d8f9539b74..6ceee19ad799 100644
+index 970782d46bba88d4202523fbc7191f0f4e58c3cd..bc8679e6bd0e399d1b716346dc469e16fb5c735a 100644
 --- a/docs/features/speculative_decoding/mtp.md
 +++ b/docs/features/speculative_decoding/mtp.md
 @@ -67,6 +67,62 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
@@ -112,7 +112,7 @@ index 34d8f9539b74..6ceee19ad799 100644
  - MTP only works for model families that support MTP in vLLM.
 diff --git a/examples/features/speculative_decoding/build_draft_token_map.py b/examples/features/speculative_decoding/build_draft_token_map.py
 new file mode 100644
-index 000000000000..a8e49be5b31e
+index 0000000000000000000000000000000000000000..a8e49be5b31ef2f034fd2285a9b6200148a22877
 --- /dev/null
 +++ b/examples/features/speculative_decoding/build_draft_token_map.py
 @@ -0,0 +1,72 @@
@@ -190,7 +190,7 @@ index 000000000000..a8e49be5b31e
 +    main()
 diff --git a/tests/model_executor/layers/test_draft_vocab.py b/tests/model_executor/layers/test_draft_vocab.py
 new file mode 100644
-index 000000000000..51b9f9bad34b
+index 0000000000000000000000000000000000000000..51b9f9bad34be6fd71db3e63ce4600cdcf55f4dc
 --- /dev/null
 +++ b/tests/model_executor/layers/test_draft_vocab.py
 @@ -0,0 +1,382 @@
@@ -577,7 +577,7 @@ index 000000000000..51b9f9bad34b
 +    assert logits is not None
 +    assert torch.equal(logits[:, DRAFT_IDS], draft_logits)
 diff --git a/tests/model_executor/test_eagle_quantization.py b/tests/model_executor/test_eagle_quantization.py
-index fb104fd08e37..fa24d521f263 100644
+index fb104fd08e37a88c05a30d1b80b6f79dc05cf716..fa24d521f26380e950a2d0a4d61e8f0fca2d5df0 100644
 --- a/tests/model_executor/test_eagle_quantization.py
 +++ b/tests/model_executor/test_eagle_quantization.py
 @@ -148,6 +148,7 @@ def test_eagle3_lm_head_receives_quant_config():
@@ -590,7 +590,7 @@ index fb104fd08e37..fa24d521f263 100644
              return_value=mock_quant_config,
 diff --git a/tests/v1/e2e/spec_decode/mtp/qwen3_5/test_draft_vocab.py b/tests/v1/e2e/spec_decode/mtp/qwen3_5/test_draft_vocab.py
 new file mode 100644
-index 000000000000..a3ca9208eee9
+index 0000000000000000000000000000000000000000..a3ca9208eee96cd6d62bf1a42cdb533db85a240d
 --- /dev/null
 +++ b/tests/v1/e2e/spec_decode/mtp/qwen3_5/test_draft_vocab.py
 @@ -0,0 +1,51 @@
@@ -646,12 +646,12 @@ index 000000000000..a3ca9208eee9
 +    assert reduced > 1.0
 +    assert reduced >= 0.9 * stock
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index 38e8361ec9c9bcd498fdd0828d689cf9f18c2649..391bb7514ffdfe656248153b1e4b8bbfd5aee8c4 100644
+index 7e5d263a338573a873df7c6737eb391e9b0281e3..3069765de528de56c54f2605bb9e99c36db7b316 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
-@@ -543,6 +543,24 @@ class SpeculativeConfig:
+@@ -561,6 +561,24 @@ class SpeculativeConfig:
      O(2 * tp_size) per token. Only applies to greedy draft selection in
-     non-tree speculation."""
+     non-tree speculation. Unset lets the model choose."""
 
 +    draft_token_map: str | None = None
 +    """Path to a list of target token ids that the drafter may propose
@@ -674,7 +674,7 @@ index 38e8361ec9c9bcd498fdd0828d689cf9f18c2649..391bb7514ffdfe656248153b1e4b8bbf
      # Ngram proposer configuration
      prompt_lookup_max: int | None = Field(default=None, ge=1)
      """Maximum size of ngram token window when using Ngram proposer. Defaults
-@@ -1569,6 +1587,14 @@ class SpeculativeConfig:
+@@ -1609,6 +1627,14 @@ class SpeculativeConfig:
                  )
          config_cls.apply_options(self)
 
@@ -691,7 +691,7 @@ index 38e8361ec9c9bcd498fdd0828d689cf9f18c2649..391bb7514ffdfe656248153b1e4b8bbf
                  "prefill_context_kv_only is not supported with speculative "
 diff --git a/vllm/model_executor/layers/draft_vocab.py b/vllm/model_executor/layers/draft_vocab.py
 new file mode 100644
-index 000000000000..6c6825a0f5ac
+index 0000000000000000000000000000000000000000..6c6825a0f5acad03af25a33ec6a38d932801021c
 --- /dev/null
 +++ b/vllm/model_executor/layers/draft_vocab.py
 @@ -0,0 +1,825 @@
@@ -1635,7 +1635,7 @@ index 156f875da8a6f876bb08a387e661403e39ccc302..b8d64e7a52c4350b5849190f82a95d92
      for module, name, child in swapped:
          setattr(module, name, _SOURCES[child][0])
 diff --git a/vllm/model_executor/models/deepseek_eagle3.py b/vllm/model_executor/models/deepseek_eagle3.py
-index 9284dd59a09b..1cf7775c9e4a 100644
+index d1e890688f4ea87a50feef5bdbfb901b384b43fe..446a427504676636f66e05e0d826516a62e5548f 100644
 --- a/vllm/model_executor/models/deepseek_eagle3.py
 +++ b/vllm/model_executor/models/deepseek_eagle3.py
 @@ -11,6 +11,7 @@ from transformers import DeepseekV2Config, DeepseekV3Config
@@ -1692,7 +1692,7 @@ index 9284dd59a09b..1cf7775c9e4a 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/model_executor/models/interfaces.py b/vllm/model_executor/models/interfaces.py
-index e5fdc65a9191..3c4f5a4636ed 100644
+index fd9f3a8f2ccf0cea77df05b973f22a3704d420f0..acd3d78cd984a6aef9fcffe38046f95096649b8e 100644
 --- a/vllm/model_executor/models/interfaces.py
 +++ b/vllm/model_executor/models/interfaces.py
 @@ -51,6 +51,7 @@ if TYPE_CHECKING:
@@ -1703,7 +1703,7 @@ index e5fdc65a9191..3c4f5a4636ed 100644
      from vllm.model_executor.layers.fused_moe import MoERunner
      from vllm.model_executor.layers.logits_processor import LogitsProcessor
      from vllm.model_executor.layers.mamba.mamba_utils import (
-@@ -1658,6 +1659,7 @@ class LocalArgmaxMixin:
+@@ -1695,6 +1696,7 @@ class LocalArgmaxMixin:
          `self.logits_processor`: LogitsProcessor
          `self.lm_head`: ParallelLMHead
          `self.draft_id_to_target_id` (optional): nn.Parameter
@@ -1711,7 +1711,7 @@ index e5fdc65a9191..3c4f5a4636ed 100644
      """
  
      logits_processor: "LogitsProcessor"
-@@ -1665,6 +1667,9 @@ class LocalArgmaxMixin:
+@@ -1702,6 +1704,9 @@ class LocalArgmaxMixin:
  
      def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
          """Vocab-parallel argmax with optional D2T remapping."""
@@ -1722,7 +1722,7 @@ index e5fdc65a9191..3c4f5a4636ed 100644
              self.lm_head,
              hidden_states,
 diff --git a/vllm/model_executor/models/llama_eagle3.py b/vllm/model_executor/models/llama_eagle3.py
-index b95983824232..9fb40107a312 100644
+index b959838242320113869698767e402b3fef2c2d32..9fb40107a31208085daa7043ac075b948ebeff4a 100644
 --- a/vllm/model_executor/models/llama_eagle3.py
 +++ b/vllm/model_executor/models/llama_eagle3.py
 @@ -11,6 +11,7 @@ from transformers import LlamaConfig
@@ -1779,7 +1779,7 @@ index b95983824232..9fb40107a312 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/model_executor/models/qwen3_5_mtp.py b/vllm/model_executor/models/qwen3_5_mtp.py
-index 86a9366..26872b5 100644
+index 86a9366dd28f41e94b078136e08454a3fcb283a2..26872b5609ef0ac9dd899e526499696bf4002df1 100644
 --- a/vllm/model_executor/models/qwen3_5_mtp.py
 +++ b/vllm/model_executor/models/qwen3_5_mtp.py
 @@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
@@ -1858,7 +1858,7 @@ index f3e9e93946d07a24ae8a44e2ef69b0977525204d..c9114c86bbae932ae5bbe6d7e4ee052f
      def precompute_and_store_context_kv(
          self,
 diff --git a/vllm/model_executor/models/qwen3_dspark.py b/vllm/model_executor/models/qwen3_dspark.py
-index 8ce33f7..a5e8860 100644
+index 0c7555db2fc5945287edb3e2a562b6b2fdec1dd9..2441805c4e62b2f69b7e49c455e200cc4cd4bb5a 100644
 --- a/vllm/model_executor/models/qwen3_dspark.py
 +++ b/vllm/model_executor/models/qwen3_dspark.py
 @@ -21,6 +21,7 @@ import torch
@@ -1869,7 +1869,7 @@ index 8ce33f7..a5e8860 100644
  from vllm.model_executor.layers.linear import ReplicatedLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
  from vllm.model_executor.layers.quantization import QuantizationConfig
-@@ -286,9 +287,7 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
+@@ -283,9 +284,7 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
  
      def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
          # Map draft-vocab ids to target ids (identity for full-vocab drafts).
@@ -1881,7 +1881,7 @@ index 8ce33f7..a5e8860 100644
      def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
          return self.model.markov_head.embed(token_ids)
 diff --git a/vllm/model_executor/models/qwen3_eagle3.py b/vllm/model_executor/models/qwen3_eagle3.py
-index c7877bc966f7..a1037f3cb3e7 100644
+index c7877bc966f7dd127735966cb38167641b29acec..a1037f3cb3e771773c28645b0013ef17ae5055ee 100644
 --- a/vllm/model_executor/models/qwen3_eagle3.py
 +++ b/vllm/model_executor/models/qwen3_eagle3.py
 @@ -10,6 +10,7 @@ from transformers import Qwen3Config
@@ -1938,7 +1938,7 @@ index c7877bc966f7..a1037f3cb3e7 100644
      def combine_hidden_states(
          self,
 diff --git a/vllm/models/qwen4_exp/amd/mtp.py b/vllm/models/qwen4_exp/amd/mtp.py
-index 1c5f19e7..99c74250 100644
+index f41ba0219b41b748c21269ff9838e90840e455cc..984d5d8eaa9335323b66740f60c56d9a11fcb93a 100644
 --- a/vllm/models/qwen4_exp/amd/mtp.py
 +++ b/vllm/models/qwen4_exp/amd/mtp.py
 @@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
@@ -1949,7 +1949,7 @@ index 1c5f19e7..99c74250 100644
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -416,6 +417,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -426,6 +427,7 @@ class Qwen4ExpMTP(
          self.lm_head: ParallelLMHead | None = None
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -1957,17 +1957,17 @@ index 1c5f19e7..99c74250 100644
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -449,7 +451,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -459,7 +461,7 @@ class Qwen4ExpMTP(
          assert self.lm_head is not None, (
              "lm_head must be shared from the target model before inference"
          )
 -        return self.logits_processor(self.lm_head, hidden_states)
 +        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
  
-     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-         def remap_weight_names():
+     @classmethod
+     def is_unused_checkpoint_weight(cls, name: str) -> bool:
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index fa2f11bc9e7f2b1a474d4d024155f6d33ae08afa..be89a8c29b0b99cb951b27b92bcaa9551c1d0ed5 100644
+index bc077b9bb7a171c2d3358ce1d0582b45e4ffe489..875a8326d15d0c441f342202361bfdf94aa93a9c 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -24,6 +24,7 @@ from vllm import envs
@@ -1978,7 +1978,7 @@ index fa2f11bc9e7f2b1a474d4d024155f6d33ae08afa..be89a8c29b0b99cb951b27b92bcaa955
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -469,6 +470,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -479,6 +480,7 @@ class Qwen4ExpMTP(
          self.lm_head: ParallelLMHead | None = None
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -1986,17 +1986,17 @@ index fa2f11bc9e7f2b1a474d4d024155f6d33ae08afa..be89a8c29b0b99cb951b27b92bcaa955
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -502,7 +504,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -512,7 +514,7 @@ class Qwen4ExpMTP(
          assert self.lm_head is not None, (
              "lm_head must be shared from the target model before inference"
          )
 -        return self.logits_processor(self.lm_head, hidden_states)
 +        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
  
-     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-         def remap_weight_names():
+     @classmethod
+     def is_unused_checkpoint_weight(cls, name: str) -> bool:
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index d842e42f9ece2694ccd4e5c87b0b53bf2f46ebf2..85ef25b7021d32c15ab8f1cad206ae4b7cca54a3 100644
+index d10d786577b349e7d17b59763816e5defbe79120..d85398f79a9ee377b3b5630aa9572b12fb9efafe 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 @@ -45,6 +45,8 @@ def share_target_lm_head(

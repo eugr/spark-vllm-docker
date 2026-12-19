@@ -311,16 +311,9 @@ class PatchSeriesTests(unittest.TestCase):
             namespace["test_fold_loop_conditioning_matches_conditioned_sublayer"](rank)
 
     def test_qwen4_draft_requires_the_trained_hidden_state_source(self):
-        patch_name = "25-pr72364.patch"
-        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
-        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
-        _, updated = self.apply_upstream_excerpt(
-            patch_name, "vllm/models/qwen4_exp/common/hyperconnection.py",
-            "qwen4_hyperconnection_upstream.py",
-        )
         _, updated = self.apply_upstream_excerpt(
             "25-qwen4-aux-hidden-state.patch", "vllm/models/qwen4_exp/common/hyperconnection.py",
-            None, hunk_terms=("+def resolve_aux_hidden_state_source",),
+            "qwen4_hyperconnection_upstream.py", hunk_terms=("+def resolve_aux_hidden_state_source",),
         )
         namespace = {}
         exec("from __future__ import annotations\n" + updated, namespace)

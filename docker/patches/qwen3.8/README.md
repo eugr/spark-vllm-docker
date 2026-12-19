@@ -53,7 +53,7 @@ The vLLM order is:
     [FlashInfer #10373](https://github.com/flashinfer-ai/flashinfer/pull/10373)
 17. [Dynamic expert offload](#dynamic-expert-offload) with incremental EPLB,
     CUDA expert tiers, staging, prefetch and DSpark draft compatibility.
-18. [#72364](https://github.com/vllm-project/vllm/pull/72364) enables
+18. Upstream [#72364](https://github.com/vllm-project/vllm/pull/72364) enables
     [DSpark and DFlash for Qwen4Exp](#qwen4exp-speculative-decoding) with
     auxiliary hidden states from the HyperConnection layers.
 19. [#75379](https://github.com/vllm-project/vllm/pull/75379) registers
@@ -112,6 +112,13 @@ The bundle's serving results are for a DGX Station GB300. Its memory settings
 and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
+
+The regular series targets vLLM `db6f004d7f6b3438aae17f4b006af7d11aa0d8e3`
+and FlashInfer `3366225922d3fe4a84dd2010dae663015dd43a1b`.
+Qwen4Exp PR #72364 merged at PR head `ae6dbc014e2bdac04bd28e776efe294117323c22`.
+The target supplies the PR changes. The local trained-state selection,
+extraction test and documentation still apply on top. The remaining vendored
+PR heads match their recorded revisions.
 
 CUTLASS DSL 4.8.0 provides `cutlass.memory.SmemAllocator` for the upstream
 Qwen4Exp small-M kernel, so the allocator workaround from

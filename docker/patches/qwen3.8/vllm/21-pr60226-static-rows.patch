@@ -1,7 +1,7 @@
 Subject: [PATCH] Refresh checkpoint-quantized draft heads with prefix-row selection
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: 28c245c0f874c31e11b437503e94174446b1b361
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: db6f004d7f6b3438aae17f4b006af7d11aa0d8e3
 
 Keep the existing explicit token-map path for the packaged Flash Next vocabulary.
 
@@ -265,12 +265,12 @@ index 0000000000000000000000000000000000000000..a875ab2c5c0a763edb146ef0858ab211
 +    assert reduced > 1.0
 +    assert reduced >= 0.9 * stock
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
-index ccb80cb07a71599d6b0cfeceb51232df833a5bba..72d5d11b4bfe1c9d10c970cefff93ef9c682fd80 100644
+index 3f88d10a7bd81387d594199ad86717ec86ecafe0..68d1ffd27f77434176f49618c1ff81cb9022e982 100644
 --- a/vllm/config/speculative.py
 +++ b/vllm/config/speculative.py
-@@ -557,6 +557,9 @@ class SpeculativeConfig:
+@@ -561,6 +561,9 @@ class SpeculativeConfig:
      O(2 * tp_size) per token. Only applies to greedy draft selection in
-     non-tree speculation."""
+     non-tree speculation. Unset lets the model choose."""
  
 +    draft_token_map_static_rows: int | None = Field(default=None, ge=1)
 +    """Draft from the first N vocabulary rows using NVFP4 or checkpoint weights."""
@@ -278,7 +278,7 @@ index ccb80cb07a71599d6b0cfeceb51232df833a5bba..72d5d11b4bfe1c9d10c970cefff93ef9
      draft_token_map: str | None = None
      """Path to a list of target token ids that the drafter may propose
      (FR-Spec). The drafter's shared lm_head is restricted to these rows, which
-@@ -1549,7 +1552,12 @@ class SpeculativeConfig:
+@@ -1639,7 +1642,12 @@ class SpeculativeConfig:
                  )
          config_cls.apply_options(self)
  
@@ -913,10 +913,10 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..ac1941a29163424d07bd6971b0c0b6e3
      ]
      for module, name, child in swapped:
 diff --git a/vllm/model_executor/models/qwen3_5_mtp.py b/vllm/model_executor/models/qwen3_5_mtp.py
-index 8cdc5705e72fdb7fe1bd9a17793e6dba4ace5345..0a532d9391b0ff1abfa7c4f33555d019f228fa4b 100644
+index 26872b5609ef0ac9dd899e526499696bf4002df1..ce1712b46a9302f7c2364ef208dc7ffbe26fbdc4 100644
 --- a/vllm/model_executor/models/qwen3_5_mtp.py
 +++ b/vllm/model_executor/models/qwen3_5_mtp.py
-@@ -229,7 +229,8 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -226,7 +226,8 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          self.draft_vocab = DraftVocab(
              self.logits_processor,
              config.vocab_size,
@@ -975,10 +975,10 @@ index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca7
  
  class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):
 diff --git a/vllm/utils/flashinfer.py b/vllm/utils/flashinfer.py
-index 6ad80a2bfafc5559d4067228e1f596b4082a56b1..6bef924a9f02da19ece8072079d863f3f096200b 100644
+index ba26720d2e4c5bc3fe02de81b6950425ba07dfef..e0c352cac9b7f055df1e0e438e0a7887780eba64 100644
 --- a/vllm/utils/flashinfer.py
 +++ b/vllm/utils/flashinfer.py
-@@ -171,6 +171,13 @@ def has_flashinfer_bf16_gemm() -> bool:
+@@ -172,6 +172,13 @@ def has_flashinfer_bf16_gemm() -> bool:
      return mod is not None and callable(getattr(mod, "mm_bf16", None))
  
  
@@ -993,10 +993,10 @@ index 6ad80a2bfafc5559d4067228e1f596b4082a56b1..6bef924a9f02da19ece8072079d863f3
  def has_flashinfer_concat_mla_kv_quant_fp8() -> bool:
      """Return whether FlashInfer exposes the MLA K/V pack + fp8 cast API."""
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index 172079329d5711e272b5db3d9cb5e9de9f20ee90..5d2ebac7d4749793d137a9423cef90cdbaa0d6d0 100644
+index d85398f79a9ee377b3b5630aa9572b12fb9efafe..ff0a1c2c09e337b5069ddddd78c56f7114f8d784 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-@@ -139,12 +139,16 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -140,12 +140,16 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
  
      maybe_share_target_embed(eagle_model, draft_inner, target_inner)
  
@@ -1014,7 +1014,7 @@ index 172079329d5711e272b5db3d9cb5e9de9f20ee90..5d2ebac7d4749793d137a9423cef90cd
      )
      if draft_head is not None:
          # MTP layers route logits through layer.shared_head.head, not
-@@ -159,7 +163,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -160,7 +164,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                      sh.head = draft_head
  
      # Only now does the drafter hold the lm_head it drafts with.
