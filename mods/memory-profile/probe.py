@@ -228,20 +228,44 @@ def model_inventory(worker):
     return storage_inventory(tensors) if tensors else None
 
 
+def group_layout(group):
+    if hasattr(group, "kv_cache_specs"):
+        layers = len(group.kv_cache_specs)
+        block_size = group.block_size
+        layouts = {(type(spec).__name__, spec.block_size, spec.page_size_bytes)
+                   for spec in group.kv_cache_specs.values()}
+        # A shared block table can contain different per-layer page strides.
+        # Only publish a uniform page size when the fixed-pool estimator can use it.
+        spec_type, page_size = None, None
+        if len(layouts) == 1:
+            name, layer_block_size, stride = layouts.pop()
+            if layer_block_size == block_size:
+                spec_type, page_size = name, stride
+    else:
+        spec = group.kv_cache_spec
+        layers, block_size = len(group.layer_names), spec.block_size
+        spec_type, page_size = type(spec).__name__, spec.page_size_bytes
+    return {"spec_type": spec_type, "layers": layers, "block_size": block_size,
+            "page_size_bytes": page_size, "draft_group": getattr(group, "is_eagle_group", False),
+            "host_resident": getattr(group, "host_resident", False)}
+
+
 def kv_inventory(worker, config):
+    extensible = getattr(worker.model_runner, "extensible_kv_cache", None)
+    if extensible is not None:
+        # The tensor views span the virtual reservation. Only the mapped pages
+        # occupy RAM, and they are managed outside PyTorch's caching allocator.
+        return {"extensible": {
+            "reserved_blocks": extensible.capacity_blocks,
+            "committed_blocks": extensible.num_committed_blocks,
+            "physical_bytes": extensible.physical_bytes}}
     from vllm.v1.core import kv_cache_utils
+    groups = [group_layout(group) for group in config.kv_cache_groups]
     cache = getattr(worker.model_runner, "kv_caches", None)
     inventory = storage_inventory(cache) if cache is not None else None
     tokens = concurrency = None
     if hasattr(kv_cache_utils, "get_kv_cache_capacity"):
         tokens, concurrency = kv_cache_utils.get_kv_cache_capacity(worker.vllm_config, config)
-    groups = []
-    for group in config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        groups.append({"spec_type": type(spec).__name__, "layers": len(group.layer_names),
-                       "block_size": spec.block_size, "page_size_bytes": spec.page_size_bytes,
-                       "draft_group": getattr(group, "is_eagle_group", False),
-                       "host_resident": getattr(group, "host_resident", False)})
     allocated = inventory["cuda_storage_bytes"] if inventory else None
     return {"storage": inventory, "num_blocks": config.num_blocks, "groups": groups,
             "configured_tensor_bytes": sum(t.size for t in config.kv_cache_tensors),

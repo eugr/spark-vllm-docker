@@ -167,6 +167,15 @@ class RequirementsTests(unittest.TestCase):
         result = C.analyze(card)
         self.assertTrue(any('automatic-KV profile' in problem for problem in result['problems']))
 
+    def test_extensible_cache_profile_has_no_fixed_pool_fit_verdict(self):
+        card = fixture(1)
+        card['ranks'][0]['kv_cache'] = {'extensible': {
+            'physical_bytes': G, 'committed_blocks': 32, 'reserved_blocks': 4096}}
+        result = C.analyze(card)
+        self.assertTrue(any('extensible KV' in problem for problem in result['problems']))
+        self.assertNotIn('utilization_estimates', result)
+        self.assertEqual(C.check_cluster(card, result, inventory(card))['status'], 'unknown')
+
     def test_pre_kv_peak_is_never_reduced(self):
         card = fixture()
         card['hosts'][0]['before_first_serving_kv_allocation_peak_increment_bytes'] = 89*G
