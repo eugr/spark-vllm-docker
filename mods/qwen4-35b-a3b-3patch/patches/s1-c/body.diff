@@ -1,0 +1,53 @@
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -500,6 +500,8 @@
+     """Quantization method that was used to quantize the draft model weights.
+     If `None`, we assume the model weights are not quantized. Note that it only
+     takes effect when using the draft model-based speculative method."""
++    quantization_config: dict[str, Any] | None = None  # [qwen4-spark-dflash2-taps]
++    """Online quantization config for targeted draft model layers."""
+     moe_backend: MoEBackend | None = None
+     """MoE backend to use for the draft model. When `None`, the draft model
+     inherits the target model's `--moe-backend` setting. Useful when the
+@@ -728,6 +730,7 @@
+             "draft_tensor_parallel_size",
+             "tensor_parallel_size",
+             "quantization",
++            "quantization_config",
+             "moe_backend",
+             "attention_backend",
+             "kv_cache_dtype",
+--- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+@@ -237,6 +237,12 @@
+ 
+         target = spec.target_model_config
+         draft_hf_overrides = cls.draft_hf_overrides(spec)
++        draft_quantization_config = None  # [qwen4-spark-dflash2-taps]
++        if spec.quantization_config is not None:
++            from vllm.config.quantization import resolve_quantization_config
++            draft_quantization_config = resolve_quantization_config(
++                spec.quantization, spec.quantization_config
++            )
+         spec.draft_model_config = ModelConfig(
+             model=spec.model,
+             runner="draft",
+@@ -253,11 +259,18 @@
+             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
+             spec_target_max_model_len=target.max_model_len,
+             quantization=spec.quantization,
++            quantization_config=draft_quantization_config,
+             enforce_eager=target.enforce_eager,
+             max_logprobs=target.max_logprobs,
+             hf_overrides=draft_hf_overrides,
+             config_format=target.config_format,
+         )
++        if (
++            draft_quantization_config is not None
++            and spec.draft_model_config.quantization is None
++        ):
++            spec.quantization = "online"
++            return cls.configure(spec)
+ 
+         config_cls = _resolve_checkpoint_config_class(spec, cls)
+         if spec.method is None:

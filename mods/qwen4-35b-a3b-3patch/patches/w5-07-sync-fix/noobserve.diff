@@ -1,0 +1,21 @@
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -86,6 +86,9 @@
+     _mbx_depth = None
+ 
+ 
++_W5_NO_OBSERVE = __import__("os").environ.get("W5_NO_DEPTH_OBSERVE") == "1"  # W5-07
++
++
+ class BaseSpeculator(ABC):
+     """Base class for V2 model runner speculators.
+ 
+@@ -696,7 +699,7 @@
+         Must run before the next `propose`, which overwrites the per-slot
+         features the verdict grades.
+         """
+-        if _mbx_depth is not None and _mbx_depth.D.on:  # MBX depth
++        if _mbx_depth is not None and _mbx_depth.D.on and not _W5_NO_OBSERVE:  # MBX depth; W5-07 switch
+             _mbx_depth.observe(idx_mapping, num_sampled, num_rejected)
+         if self.acceptance_estimator is not None:
+             self.acceptance_estimator.step(idx_mapping, num_sampled, num_rejected)
