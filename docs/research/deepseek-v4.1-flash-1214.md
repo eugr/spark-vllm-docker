@@ -697,3 +697,44 @@ The shipped recipe defaults `--max-model-len` to 524288 (512K) at the
 requester's preference; upstream's measured text profile ran 1048576. The
 fixed ~2.06 GiB KV pool (~1.5M tokens at the measured ~1,334-1,790 B/token)
 still covers 512K contexts, so no other setting changed.
+
+### 9.4 The wider `-1214` EXL3 ecosystem (fetched 2026-12-20, after §9.1-9.3)
+
+Every measured dual-Spark vLLM path for `-1214` is a **custom image on top of
+upstream vLLM plus an EXL3 plugin** — none uses the B12X fork's `exl3.py`:
+
+- **sfxnz** (`sfxnz/DeepSeek-V4.1-Flash-1214-EXL3`, MIT pack; recipe
+  `sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark`): MCG
+  per-expert mixed-K (K∈{2,3,4}), 2.780 bpw, ExLlamaV3 v1.7.4. Image
+  `dsv41-flash-exl3-sm121:e23-1214`. Serving stack: vLLM + **AGPL-3.0-only**
+  `vcruz305/vllm-exl3` plugin and `p2b` kernels, patched in the recipe's
+  `docker/patch/` (dozens of scripts: decoder_replay, dspark_block2/fast_draft,
+  dense_gemv(+.cu), widen_p2b_*, chat_encoder_1214, engram disk/prestage,
+  uma/vision/decoder hooks; network serving of the patched `vllm-exl3` carries
+  AGPL disclosure obligations). Their model card states stock vLLM and
+  ExLlamaV3 wheels cannot load per-expert mixed-K packs. Measured on 2× Spark:
+  prose decode C1 49.28 tok/s, C4 aggregate 100.41, prefill up to 4,407 tok/s,
+  2.28M lossless FP8 KV tokens (6 GiB), cold startup 95.5 s, served KL vs
+  native 0.018067 (top-1 0.9598), MMLU 94.74%.
+- **diffbot** (`diffbot/DeepSeek-V4.1-Flash-1214-EXL3-3bpw-2x-RTX-PRO-6000`):
+  MUL1 3-bit + int4 Engram + DSpark EXL3 drafter, but built for **2× RTX PRO
+  6000 (sm_120 discrete)**: prebuilt sm_120 kernels (xmoe, n114, n154), PCIe
+  P2P 8-bit all-reduce, host-RAM expert offload with an AVX-512 CPU runtime,
+  pinned to vLLM `nightly-5555a2d8` + PRs #59585/#61039/#61142/#60792/#62196 +
+  their patches; `patches/vllm-exl3/` is AGPL-3.0-only. Not portable to Spark's
+  unified-memory GB10 (no PCIe host/device split, ARM hosts).
+- **local-inference-lab/vllm PR #766** (open, "adapted for B12X 1.3.0"): adds
+  the 2,965-line rank-sliced EXL3 stack (`hybrid_tr3_tail` metadata,
+  per-expert `trellis|suh|svh|mcg` tensors, GLM-5.3-Flash/GLM5next integration,
+  draft-quant hydration, `VLLM_EXL3_*` env knobs). Targets GLM-style tr3
+  checkpoints, not any `-1214` pack; the merged karmic-kraken `exl3.py` (10 KB)
+  still expects the `exl3-v1` manifest container with MXFP8 dense.
+
+Conclusion: integrating a community `-1214` stack into this repo's B12X build
+lane means porting that stack's patches/plugin/kernels onto the
+`dev/karmic-kraken` tree (different package layout and anchors), building
+ExLlamaV3 for sm_121, and iterating against live Sparks — build-time
+engineering, not a runtime mod, and gated on hardware this development
+environment does not have. The alternative in-repo paths remain §6.3 Option B
+(checkpoint in `exl3-v1` format or a converter) and tracking the fork's open
+EXL3 PRs.
