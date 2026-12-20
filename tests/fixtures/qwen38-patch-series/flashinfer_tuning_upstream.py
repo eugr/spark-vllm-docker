@@ -85,6 +85,15 @@ class TuningConfig:
             Cold-L2 profiling uses a separate measurement path. This
             choice is recorded as tuning provenance because it can change the
             winner; ordinary lookup can still consume that winner.
+        profile_warmup: Untimed eager calls per candidate before measurement.
+            ``None`` uses the autotuner default.
+        early_stop_ratio: Cold-L2 graph profiling only. After
+            ``early_stop_samples`` samples, a candidate whose median exceeds
+            this multiple of the fastest time measured so far in the same
+            profile bucket returns that median instead of taking the remaining
+            samples. Candidates near the leader are always fully sampled.
+            ``None`` disables it.
+        early_stop_samples: Samples taken before the early-stop check.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -106,6 +115,22 @@ class TuningConfig:
     # (e.g. token_selected_experts in MoE workloads).
     inputs_pre_hook: Callable | None = None
     use_cuda_graph_individual_timing: bool = False
+    profile_warmup: int | None = None
+    early_stop_ratio: float | None = None
+    early_stop_samples: int = 3
+
+    def __post_init__(self) -> None:
+        if self.early_stop_ratio is not None:
+            # A ratio below 1 could stop the leader; zero samples has no median.
+            if not self.early_stop_ratio >= 1.0:
+                raise ValueError("early_stop_ratio must be at least 1")
+            if (
+                not isinstance(self.early_stop_samples, int)
+                or self.early_stop_samples < 1
+            ):
+                raise ValueError("early_stop_samples must be a positive integer")
+        if self.profile_warmup is not None and self.profile_warmup < 0:
+            raise ValueError("profile_warmup must be non-negative")
 
     @property
     def uses_cold_chain(self) -> bool:

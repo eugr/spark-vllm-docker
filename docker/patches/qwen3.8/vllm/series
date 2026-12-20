@@ -14,4 +14,14 @@
 15-package-draft-vocab.patch
 16-flash-next-fp4.patch
 17-flash-next-b12x-loader.patch
-18-pr65182.patch
+# PR #65182 merged as 1687c2e0aa; upstream supplies Mamba2 graph input binding.
+19-pr66906.patch
+20-pr66909.patch
+21-pr60226-static-rows.patch
+22-pr69214.patch
+23-cutlass-nvfp4-fc1-scale.patch
+24-dynamic-expert-offload.patch
+# PR #72364 merged; upstream supplies Qwen4Exp auxiliary hidden states.
+25-qwen4-aux-hidden-state.patch
+# CUTLASS DSL 4.8.0 supports Qwen4's upstream cutlass.memory.SmemAllocator.
+27-pr75379.patch

@@ -1,0 +1,34 @@
+recipe_version: "1"
+name: Qwen4-35B-A3B NVFP4
+description: Single-Spark Qwen4 serving with vision
+model: local-inference-lab/Qwen4-35B-A3B-NVFP4
+container: vllm-node
+solo_only: true
+mods:
+  - mods/qwen4
+defaults:
+  host: "0.0.0.0"
+  port: 8000
+  gpu_memory_utilization: 0.8
+  max_model_len: "auto"
+  tensor_parallel: 1
+env:
+  VLLM_USE_RUST_FRONTEND: "0"
+command: |
+  vllm serve local-inference-lab/Qwen4-35B-A3B-NVFP4 \
+    --host {host} \
+    --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs 4 \
+    --max-num-batched-tokens 4096 \
+    --load-format instanttensor \
+    --kv-cache-dtype fp8 \
+    --trust-remote-code \
+    --tokenizer-mode qwen4 \
+    --reasoning-parser qwen4 \
+    --tool-call-parser qwen4 \
+    --enable-auto-tool-choice \
+    --compilation-config '{{"cudagraph_mode":"FULL_AND_PIECEWISE"}}' \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":3}}'

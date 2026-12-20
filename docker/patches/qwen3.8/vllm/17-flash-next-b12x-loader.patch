@@ -1,7 +1,7 @@
 Subject: [PATCH] Flash Next B12X checkpoint loading in the regular lane
 
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 0fda86a35419c9c70dbfada224c838c10fbb62ad
+Refresh-Base: 956def4013b0de4a83f2075b11287d35a3119870
 
 Apply after 16-flash-next-fp4.patch.
 Reference: local-inference-lab/vllm
@@ -22,10 +22,10 @@ Route scoped transfers through upstream copy_weight_ after mmap prefaulting.
 
 diff --git a/tests/model_executor/model_loader/test_flash_next_b12x_loader.py b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a0392538c333
+index 0000000000000000000000000000000000000000..5f947f32283fececc3f349b1177e5b4e59b20cfa
 --- /dev/null
 +++ b/tests/model_executor/model_loader/test_flash_next_b12x_loader.py
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,617 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Real-tensor regressions for the regular Flash Next loader backport.
@@ -418,24 +418,37 @@ index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a039
 +    torch.testing.assert_close(target, data[4:])
 +
 +
-+def test_composed_loader_flushes_before_transform_and_restores_scope(transfer):
++def test_transformed_loader_materializes_before_transform_and_restores_scope(transfer):
 +    funcs = definitions(
 +        "vllm/model_executor/model_loader/weight_utils.py",
-+        {"default_weight_loader", "composed_weight_loader"},
-+        dict(
-+            copy_weight_=transfer.copy_weight_,
-+            flush_weight_transfers=transfer.flush_weight_transfers,
-+        ),
++        {"default_weight_loader", "transformed_weight_loader"},
++        dict(copy_weight_=transfer.copy_weight_),
 +    )
 +    writer = QueuedWriter()
 +    target = torch.zeros(4)
-+    load = funcs.composed_weight_loader(funcs.default_weight_loader, lambda p: p + 10)
-+    with pytest.raises(RuntimeError), transfer.weight_transfer(writer):
++    load = funcs.transformed_weight_loader(funcs.default_weight_loader, lambda p: p + 10)
++    with pytest.raises(RuntimeError, match="load failed"), transfer.weight_transfer(writer):
 +        load(target, writer.source(torch.arange(4.0)))
 +        torch.testing.assert_close(target, torch.arange(4.0) + 10)
 +        raise RuntimeError("load failed")
 +    funcs.default_weight_loader(target, torch.ones(4))
 +    torch.testing.assert_close(target, torch.ones(4))
++
++
++def test_transformed_loader_preserves_sparse_markers(transfer):
++    funcs = definitions(
++        "vllm/model_executor/model_loader/weight_utils.py",
++        {"transformed_weight_loader"},
++    )
++    def sparse_load(param, weight):
++        param.copy_(torch.where(weight.isnan(), param, weight))
++
++    writer = QueuedWriter()
++    target = torch.tensor([10.0, 20.0])
++    load = funcs.transformed_weight_loader(sparse_load, lambda p: p + 10)
++    with transfer.weight_transfer(writer):
++        load(target, writer.source(torch.tensor([float("nan"), 3.0])))
++        torch.testing.assert_close(target, torch.tensor([10.0, 13.0]))
 +
 +
 +def test_default_loader_finishes_before_weight_tracking(loaders, transfer):
@@ -506,7 +519,7 @@ index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a039
 +    registry = {"safetensors": loaders.default}
 +    get_loader = definitions(
 +        "vllm/model_executor/model_loader/__init__.py",
-+        {"get_model_loader"},
++        {"get_model_loader", "get_model_loader_cls"},
 +        dict(_LOAD_FORMAT_TO_MODEL_LOADER=registry),
 +    ).get_model_loader
 +    assert type(get_loader(LoadConfig(load_format="safetensors"))) is loaders.default
@@ -527,12 +540,15 @@ index 0000000000000000000000000000000000000000..dea491a76d913169642e450eca82a039
 +    for name in (
 +        "mtp.layers.0.weight",
 +        "model.language_model.mtp.layers.0.weight",
++    ):
++        assert not unused(name)
++    for name in (
 +        "model.language_model.embed_tokens.weight",
 +        "lm_head.weight",
 +        "mtp.shared_head.head.weight",
++        "model.language_model.layers.0.weight",
++        "visual.patch_embed.weight",
 +    ):
-+        assert not unused(name)
-+    for name in ("model.language_model.layers.0.weight", "visual.patch_embed.weight"):
 +        assert unused(name)
 +
 +
@@ -721,10 +737,10 @@ index 7ef4d4707d3e3e3b0d204d28ce0eee1cf1ecfacb..c3dfc3809bf59992bb59cfb356f9c1ae
                  return True if return_success else None
 
 diff --git a/vllm/model_executor/layers/mamba/mamba_mixer2.py b/vllm/model_executor/layers/mamba/mamba_mixer2.py
-index 680e587285c8be9b2e27e1672d33cb0bc2fabfd6..049f0eac249afc6d5495f69dcf5c867d418b8bd9 100644
+index 120d941545f98ad396f5c0e86f100d698a79a9c0..eddd9c20752cabf9a570624d0c6fdeb4c2780d9c 100644
 --- a/vllm/model_executor/layers/mamba/mamba_mixer2.py
 +++ b/vllm/model_executor/layers/mamba/mamba_mixer2.py
-@@ -60,6 +60,7 @@ from vllm.model_executor.model_loader.weight_utils import (
+@@ -74,6 +74,7 @@ from vllm.model_executor.model_loader.weight_utils import (
  )
  from vllm.model_executor.parameter import BasevLLMParameter
  from vllm.model_executor.utils import set_weight_attrs
@@ -732,31 +748,27 @@ index 680e587285c8be9b2e27e1672d33cb0bc2fabfd6..049f0eac249afc6d5495f69dcf5c867d
  from vllm.platforms import current_platform
  from vllm.utils.torch_utils import (
      LayerNameType,
-@@ -245,13 +246,12 @@ def mamba_v2_sharded_weight_loader(
+@@ -264,12 +265,13 @@ def mamba_v2_sharded_weight_loader(
              #   seem to handle slices well.
              # https://github.com/python/mypy/issues/2410
              target_slice = param.data[boundary : (boundary + take), ...]
--            param.data[
--                boundary : (boundary + take), ...  # type: ignore[misc]
--            ] = loaded_weight[
--                loaded_start_idx : (
--                    loaded_start_idx + take
--                )  # type: ignore[misc]
--            ].view_as(target_slice)
+-            target_slice.copy_(
 +            copy_weight(
 +                target_slice,
-+                loaded_weight[loaded_start_idx : loaded_start_idx + take].view_as(
-+                    target_slice
-+                ),
-+            )
+                 loaded_weight[
+                     loaded_start_idx : (
+                         loaded_start_idx + take
+                     )  # type: ignore[misc]
+-                ].view(target_slice.shape)
++                ].view(target_slice.shape),
+             )
  
              # move indexing boundaries
-             boundary += shard_size
 diff --git a/vllm/model_executor/model_loader/__init__.py b/vllm/model_executor/model_loader/__init__.py
-index 226caebe1cd49fac95d9f66ec14e4c7aab71f9c8..fc7fb868d84365c7b8231efbf393012ab548a520 100644
+index 630f887f23c1500ab0d1f14fbf03ebd97163088b..a6205c5c8ad56137652f12f1466f9a5580a6797b 100644
 --- a/vllm/model_executor/model_loader/__init__.py
 +++ b/vllm/model_executor/model_loader/__init__.py
-@@ -32,6 +32,7 @@ logger = init_logger(__name__)
+@@ -40,6 +40,7 @@ logger = init_logger(__name__)
  # if a new load format is added here
  LoadFormats = Literal[
      "auto",
@@ -764,9 +776,9 @@ index 226caebe1cd49fac95d9f66ec14e4c7aab71f9c8..fc7fb868d84365c7b8231efbf393012a
      "hf",
      "dummy",
      "fastsafetensors",
-@@ -123,6 +124,10 @@ def register_model_loader(load_format: str):
- def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
-     """Get a model loader based on the load format."""
+@@ -131,6 +132,10 @@ def register_model_loader(load_format: str):
+ def get_model_loader_cls(load_config: LoadConfig) -> type[BaseModelLoader]:
+     """Get the model loader class for the load format."""
      load_format = load_config.load_format
 +    if load_format == "b12x" and load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
 +        from vllm.model_executor.model_loader.b12x_loader import B12xModelLoader
@@ -774,7 +786,7 @@ index 226caebe1cd49fac95d9f66ec14e4c7aab71f9c8..fc7fb868d84365c7b8231efbf393012a
 +        _LOAD_FORMAT_TO_MODEL_LOADER[load_format] = B12xModelLoader
      if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
          raise ValueError(f"Load format `{load_format}` is not supported")
-     return _LOAD_FORMAT_TO_MODEL_LOADER[load_format](load_config)
+     return _LOAD_FORMAT_TO_MODEL_LOADER[load_format]
 diff --git a/vllm/model_executor/model_loader/b12x_loader.py b/vllm/model_executor/model_loader/b12x_loader.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..6d256786f34b3f0384a5cf98ed56409ea5de9762
@@ -1036,25 +1048,19 @@ index 013ba42a8fa7470e8520f7337b29d599aa4ed21d..f4cf32c8263f8666a9a4d046686c2510
          self.counter_after_loading_weights = time.perf_counter()
          logger.info_once(
 diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
-index 11d37a3b25f9fe678fc6227794a24ccc80adffb2..326ab93e95d6e51e55151776ba2abaab9603a658 100644
+index a210563b473efdd7de33c2d5494e28e1552d0792..b7f07bc6ba1458fde29a18a244ccc0c6c2cd9633 100644
 --- a/vllm/model_executor/model_loader/weight_utils.py
 +++ b/vllm/model_executor/model_loader/weight_utils.py
-@@ -49,6 +49,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
-     should_skip_weight,
- )
- from vllm.model_executor.utils import copy_weight_
-+from vllm.model_executor.weight_transfer import flush_weight_transfers
- from vllm.platforms import current_platform
- from vllm.tracing import instrument
- from vllm.transformers_utils.repo_utils import hf_api, hf_fs
-@@ -1635,6 +1636,8 @@ def composed_weight_loader(
+@@ -1695,6 +1695,10 @@ def transformed_weight_loader(
+         raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
  
-     def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-         loader(param, loaded_weight)
-+        if not param.is_meta:
-+            flush_weight_transfers()
-         param.data.copy_(fn(param))
-         return
+     def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
++        if loaded_weight.is_meta and not param.is_meta:
++            from vllm.model_executor.weight_transfer import materialize_weight
++
++            loaded_weight = materialize_weight(loaded_weight)
+         loaded_weight = loaded_weight.to(param.device).to(param.dtype)
+         return loader(param, fn(loaded_weight))
  
 diff --git a/vllm/model_executor/utils.py b/vllm/model_executor/utils.py
 index 7c6d435bf5e379f4ce1fb493163385752fc38a22..ae6e4ea71853d3ace12a6dfabc6fe2f81339a2d3 100644
@@ -1072,18 +1078,3 @@ index 7c6d435bf5e379f4ce1fb493163385752fc38a22..ae6e4ea71853d3ace12a6dfabc6fe2f8
  
  
  def _extent(t: torch.Tensor) -> int:
-diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index c5e72e08c0e3614937ee291f038bfb8c95713a90..0918b4501ec711a4e1c165bb1d52193d1ff05f34 100644
---- a/vllm/models/qwen4_exp/nvidia/mtp.py
-+++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -469,6 +469,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
-     ) -> torch.Tensor | None:
-         return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
- 
-+    @staticmethod
-+    def is_unused_checkpoint_weight(name: str) -> bool:
-+        return _remap_mtp_weight_name(name) is None
-+
-     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-         def remap_weight_names():
-             for name, weight in weights:

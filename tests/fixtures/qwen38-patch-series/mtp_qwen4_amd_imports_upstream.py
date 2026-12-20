@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Excerpts from upstream b409a4f0d787fdddb75ec2e8ddb6dfcfd36235b7 (with preceding series entries).
+# Excerpts from upstream 61fffbc9c81d802c8c0b61cc647f5291e6f59f5f (with preceding series entries).
 # vllm/models/qwen4_exp/amd/mtp.py
 
 # SPDX-License-Identifier: Apache-2.0
@@ -25,8 +25,8 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor

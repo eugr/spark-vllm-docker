@@ -1,0 +1,43 @@
+Subject: Verify pinned manifests before parsing and package top-level cubins
+Refresh-Base: 28187268d74ef36d0923ae9fe060e4ff3d427c3c
+
+FlashInfer #10936 supplies manifest enumeration and cached-manifest reuse.
+Retain digest verification after download and the wheel file selection.
+
+diff --git a/flashinfer/artifacts.py b/flashinfer/artifacts.py
+index 5d502318eccad65bcb186e5ad490b99c137efd49..d2f782047a9de174a45dc27ebf8d67e974fafff9 100644
+--- a/flashinfer/artifacts.py
++++ b/flashinfer/artifacts.py
+@@ -215,9 +215,7 @@ def get_checksums(subdirs):
+         )
+         checksum_path = FLASHINFER_CUBIN_DIR / safe_urljoin(subdir, "checksums.txt")
+         # A cached manifest matching its pin is reused without a request.
+-        expected_sha256 = CheckSumHash.map_checksums.get(
+-            safe_urljoin(subdir, "checksums.txt")
+-        )
++        expected_sha256 = CheckSumHash.map_checksums[safe_urljoin(subdir, "checksums.txt")]
+         if (
+             not download_file(uri, checksum_path, expected_sha256=expected_sha256)
+             and not checksum_path.is_file()
+@@ -230,6 +228,8 @@ def get_checksums(subdirs):
+                 f"from {uri}. Check that the pin exists in "
+                 f"{FLASHINFER_CUBINS_REPOSITORY} and is reachable."
+             )
++        if not verify_cubin(str(checksum_path), expected_sha256):
++            raise RuntimeError(f"Checksum mismatch for artifact manifest {checksum_path}")
+         with open(checksum_path, "r") as f:
+             for line in f:
+                 sha256, filename = line.strip().split()
+@@ -289,7 +289,11 @@ def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
+         checksum_path = safe_urljoin(cubin_dir, "checksums.txt")
+         yield (checksum_path, CheckSumHash.map_checksums[checksum_path])
+         for full_path, sha256 in manifests[cubin_dir].items():
+-            if full_path.endswith((".cubin", ".h")) and full_path not in meta_headers:
++            if full_path in meta_headers:
++                continue
++            if full_path.endswith(".h") or (
++                full_path.endswith(".cubin") and full_path.rpartition("/")[0] + "/" == cubin_dir
++            ):
+                 yield (full_path, sha256)
+ 
+ 

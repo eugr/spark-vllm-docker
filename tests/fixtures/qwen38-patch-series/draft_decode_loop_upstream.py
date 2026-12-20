@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
+import functools
 from abc import abstractmethod
 from typing import Any
 
@@ -15,15 +17,14 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
+from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
 
-# Upstream excerpts from 790be385c8a69f45ec9a7a85ef00836d1684060f:
-# vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
-
+# Excerpts from upstream 81d0c4e40c4821867615da73379c7624d2ea66b6.
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     def _prefill_capture_slot_mappings(self) -> torch.Tensor | None:
         return None
@@ -80,6 +81,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             else None
         )
 
+        if self.early_exit is not None:
+            self.early_exit.begin_propose(num_speculative_steps)
         self.on_multi_step_decode_begin(num_reqs)
         multi_step_decode_fn = (
             self._run_fused_multi_step_decode
@@ -189,4 +192,3 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             batch_desc.cg_mode,
             num_speculative_steps,
         )
-

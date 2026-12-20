@@ -1,0 +1,126 @@
+Subject: [PATCH] [PR #75379] [Model] Register Mistral Large 4 routed layers for EPLB
+Upstream-PR: https://github.com/vllm-project/vllm/pull/75379
+Upstream-Commit: 96ef6d185c6c6f22e75c930146ff0f9232d2ba9f
+Refresh-Base: 254f5daec0b76f223d4e2af103099841103c4380
+
+diff --git a/docs/serving/expert_parallel_deployment.md b/docs/serving/expert_parallel_deployment.md
+index 8ae28d19135bee331ff3e1b31c77588066eeca36..db98c01f6ad357a8ef0f1c6ee833484c2bbf7291 100644
+--- a/docs/serving/expert_parallel_deployment.md
++++ b/docs/serving/expert_parallel_deployment.md
+@@ -238,8 +238,15 @@ While MoE models are typically trained so that each expert receives a similar nu
+ Enable EPLB with the `--enable-eplb` flag.
+
+ When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
+
++### Mistral Large 4
++
++The NVIDIA Mistral Large 4 implementation exposes its locally owned routed
++expert layers and expert-count metadata through the `MixtureOfExperts`
++interface. EPLB discovers these routed layers while excluding the dense prefix
++and pipeline placeholders.
++
+ ### Multimodel EPLB with speculative decoding
+
+ When speculative decoding uses a draft model that implements `MixtureOfExperts`
+ (for example Qwen3-Next MTP, EAGLE, or DeepSeek DSpark), vLLM registers the
+diff --git a/tests/models/mistral/test_ml4_compressed_tensors.py b/tests/models/mistral/test_ml4_compressed_tensors.py
+index c29b2509f6957432061e234b3b6f4eb266aeb8f5..b9db1a09034231e6420f0e64c93600513b033b8c 100644
+--- a/tests/models/mistral/test_ml4_compressed_tensors.py
++++ b/tests/models/mistral/test_ml4_compressed_tensors.py
+@@ -230,8 +230,17 @@ def ml4_compressed_tensors_checkpoint(tmp_path_factory) -> Path:
+     save_file(_checkpoint_tensors(), path / "consolidated.safetensors")
+     return path
+
+
++def _moe_metadata(model):
++    from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
++
++    moe = get_mixture_of_experts_model(model)
++    assert moe is not None
++    return len(moe.moe_layers), moe.num_logical_experts, moe.num_local_physical_experts
++
++
++@pytest.mark.usefixtures("enable_pickle")
+ def test_compressed_tensors_without_kv_cache_scheme_loads(
+     vllm_runner, ml4_compressed_tensors_checkpoint
+ ):
+     """compressed-tensors puts a KV-cache method on every attention layer; its
+@@ -251,5 +260,7 @@ def test_compressed_tensors_without_kv_cache_scheme_loads(
+             SamplingParams(
+                 temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
+             ),
+         )
++        # The dense prefix must not be registered as an MoE layer for EPLB.
++        assert llm.llm.apply_model(_moe_metadata) == [(1, _EXPERTS, _EXPERTS)]
+     assert len(outputs[0].outputs[0].token_ids) == 4
+diff --git a/vllm/models/mistral/mistral_large4/nvidia/model.py b/vllm/models/mistral/mistral_large4/nvidia/model.py
+index 1f891aff1a9254060bf4e3431fdf62109de90ea1..a45cf8598217740c7028429fce73417990751982 100644
+--- a/vllm/models/mistral/mistral_large4/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large4/nvidia/model.py
+@@ -30,9 +30,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+ )
+ from vllm.model_executor.model_loader.weight_utils import (
+     default_weight_loader,
+ )
+-from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
++from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
++    MixtureOfExperts,
++    SupportsEagle3,
++)
+ from vllm.model_executor.models.utils import (
+     PPMissingLayer,
+     WeightsMapper,
+     extract_layer_index,
+@@ -453,9 +457,9 @@ def _load_weights(
+         mistral_model.rotary_emb.set_lerope_alpha(lerope_alpha)
+     return loaded
+
+
+-class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
++class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+         config = vllm_config.model_config.hf_config
+         self.config = config
+@@ -478,8 +482,40 @@ class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+         )
+
++        self.moe_layers = [
++            layer.mlp.experts
++            for layer in self.model.layers
++            if isinstance(layer, MistralLarge4DecoderLayer)
++            and isinstance(layer.mlp, MistralMoE)
++        ]
++        self.num_moe_layers = len(self.moe_layers)
++        self.num_expert_groups = config.n_group or 1
++        self.num_shared_experts = config.n_shared_experts or 0
++        self.num_logical_experts = config.n_routed_experts or 0
++        self.num_routed_experts = self.num_logical_experts
++        self.num_physical_experts = (
++            self.moe_layers[0].moe_config.num_experts if self.moe_layers else 0
++        )
++        self.num_local_physical_experts = (
++            self.moe_layers[0].moe_config.num_local_experts if self.moe_layers else 0
++        )
++        self.num_redundant_experts = (
++            self.num_physical_experts - self.num_logical_experts
++            if self.moe_layers
++            else 0
++        )
++
++    def update_physical_experts_metadata(
++        self, num_physical_experts: int, num_local_physical_experts: int
++    ) -> None:
++        assert self.num_local_physical_experts == num_local_physical_experts
++        self.num_physical_experts = num_physical_experts
++        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
++        for layer in self.moe_layers:
++            layer.update_expert_map()
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.embed_input_ids(input_ids)
+
+     def forward(

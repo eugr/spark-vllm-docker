@@ -260,13 +260,17 @@ class DependencyBuildTests(unittest.TestCase):
         )
         return subprocess.run(
             ["sh", "-c", run], cwd=self.root,
-            env={**self.env, "CUTLASS_DSL_VERSION": "4.7.0"},
+            env={**self.env, "CUTLASS_DSL_VERSION": "4.8.0"},
             text=True, capture_output=True,
         )
 
     def assert_vllm_requirements_prepared(self, helper):
         result = self.run_vllm_requirements()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "requirements/cuda.txt").read_text(),
+            "nvidia-cutlass-dsl[cu13]==4.8.0\n",
+        )
         self.assertEqual((self.root / "torch-helper.log").read_text(), helper + "\n")
         self.assertEqual(self.commands(), [{
             "args": ["pip", "install", "-r", "requirements/build/cuda.txt", "setuptools-rust>=1.9.0"],

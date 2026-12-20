@@ -1,0 +1,53 @@
+diff --git a/tests/kernels/moe/test_flashinfer_moe.py b/tests/kernels/moe/test_flashinfer_moe.py
+index df11694730747e8dc1ef46eb0e7b9dcd345e370d..50905492569130e6d622c24edece64772f4e41e6 100644
+--- a/tests/kernels/moe/test_flashinfer_moe.py
++++ b/tests/kernels/moe/test_flashinfer_moe.py
+@@ -53,6 +53,32 @@ MNK_FACTORS = [
+ ]
+ 
+ 
++def test_cutlass_nvfp4_prequantized_fc1_scale():
++    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
++        NvFp4MoeBackend,
++        make_nvfp4_moe_quant_config,
++    )
++
++    layer = torch.nn.Module()
++    fc1 = torch.full((4,), 0.5)
++    fc2 = torch.tensor([1.0, 2.0, 4.0, 8.0])
++    weight_scales = torch.ones(4)
++    for value in (0.5, 0.25):
++        fc1.fill_(value)
++        config = make_nvfp4_moe_quant_config(
++            NvFp4MoeBackend.FLASHINFER_CUTLASS,
++            w13_scale=weight_scales,
++            w2_scale=weight_scales,
++            w13_scale_2=weight_scales,
++            w2_scale_2=weight_scales,
++            a13_scale=fc1,
++            a2_scale=fc2,
++            layer=layer,
++        )
++        torch.testing.assert_close(config.a1_gscale, torch.tensor(1.0 / value))
++        torch.testing.assert_close(config.a2_gscale, fc2.reciprocal())
++
++
+ @pytest.mark.parametrize(
+     "activation",
+     [MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE],
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+index cbd83fec8d268e0c5cde8d8bde538f358ff5c7d0..bd0cff080573bb20ff63c907a3079e6cae118cc1 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+@@ -635,6 +635,11 @@ def make_nvfp4_moe_quant_config(
+         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
+         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
+ 
++    if backend == NvFp4MoeBackend.FLASHINFER_CUTLASS:
++        # Weight preparation repeats one layer-wide maximum for all experts.
++        # FlashInfer requires a rank-zero FC1 scale for inputs quantized before
++        # routing. Keep the registered per-expert parameters for weight reload.
++        a13_scale = a13_scale.reshape(-1)[0]
+     a1_gscale = 1.0 / a13_scale
+     a2_gscale = 1.0 / a2_scale
+     if layer is not None:
