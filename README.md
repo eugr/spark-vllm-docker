@@ -353,22 +353,41 @@ two Sparks: even with the Engram tables on NVMe, TP2 resident weights are
 ~143-145 GiB per rank against ~121.7 GiB usable memory, which is why the
 native V4.1 recipes remain 3x/4x-only.
 
-The recipe wraps the proven dual-Spark stack from `avifenesh/drinkme`
-(`serve/deepseek-1214-spark` @ `81b9992`): it pulls the pinned
-`ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image and applies the
-new `mods/deepseek-v4.1-flash-1214-spark` mod (vendored patch groups, Spark
-EXL3 kernels, and the prebuild step, with Apache-2.0 attribution) to each
-fresh container. The model directory must contain the EXL3 checkpoint plus the
-native Engram shards 47-48 from `deepseek-ai/DeepSeek-V4.1-Flash-1214`
-(~407 GB per Spark) and be mounted read-only at `/model`:
+The recipe builds on the regular lane with a Qwen3.8-style patchset instead
+of a separate Dockerfile or enable flag: its `--vllm-ref` pins upstream
+vLLM `6e517b15c1833cf72a7f557ee32524d98682e617`, the tree the sudoingX
+patches are anchored to. The `Dockerfile` self-gates on that pin: the series
+(`docker/patches/dsv41-exl3/vllm/`, the 20 sudoingX `dgx-spark-deepseek-v41`
+v1.1 patches, vendored unmodified, Apache-2.0) applies only when the
+checked-out tree is the pinned commit, and the runner's EXL3 component block
+builds only when the wheel's recorded commit matches. The components are
+ExLlamaV3 v1.6.0 (MIT), the `vllm_exl3_moe` plugin, and the
+`avifenesh/drinkme` 1214 layer vendored in
+`mods/deepseek-v4.1-flash-1214-spark/` (six patch groups, Spark EXL3
+kernels, the sha256-pinned 1214 prompt encoder, precompiled JIT extensions).
+Every other build of the regular Dockerfile is unaffected. The drinkme
+`before/after.sha256` manifests verify the tree with the three files the
+regular lane's own builder patches legitimately change excluded
+(`docker/patches/dsv41-exl3/manifest-exclusions.txt`); those files remain
+fail-closed through GNU patch's context matching. The build is arm64/GB10-only
+and always compiles from source; the first build takes hours.
+
+The model directory must contain the EXL3 checkpoint plus the native Engram
+shards 47-48 from `deepseek-ai/DeepSeek-V4.1-Flash-1214` (~407 GB per Spark)
+and be mounted read-only at `/model`:
 
 ```bash
 ./run-recipe.sh deepseek-v4.1-flash-1214 \
   -v "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw:/model:ro" --setup
 ```
 
-Experimental: dry-run validated in this repo, not yet tested on live Sparks.
-It reproduces the upstream recipe's measured configuration (DSpark k=5,
+The runtime mod `mods/deepseek-v4.1-flash-1214-spark/run.sh` remains for the
+alternative flow that pulls the published
+`ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image instead.
+Experimental: dry-run validated in this repo, not yet built or tested on live
+Sparks; the recipe header lists the first-build tuning risks (FlashInfer
+ref, main-anchored regular-lane patches at the older pinned ref). It
+reproduces the upstream recipe's measured configuration (DSpark k=5,
 disk-backed Engram tables) with a 512K-token context default; upstream
 measured a 1M-token text profile. See
 `docs/research/deepseek-v4.1-flash-1214.md` for the full analysis.
@@ -2498,7 +2517,7 @@ The repository includes several pre-configured mods in the `mods/` directory:
 - **fix-qwen3-coder-next/**: Qwen3-Coder-Next runtime and performance fixes.
 - **[qwen4/](mods/qwen4/README.md)**: Adds Qwen4 checkpoint registration, native chat rendering, reasoning, and tool calling.
 - **radixark-dspark/**: Routes Qwen DSpark checkpoints such as `RadixArk/Qwen3.8-27B-DSpark` to vLLM's Qwen3 DSpark loader instead of the DeepSeek-V4 loader.
-- **[deepseek-v4.1-flash-1214-spark/](mods/deepseek-v4.1-flash-1214-spark/README.md)**: Applies vendored `avifenesh/drinkme` patch groups (rank-block loader, 1214 chat, memory/prefill/decode/transport), the Spark EXL3 kernels, and the prebuild/scratch-check step to the pinned `ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image, enabling the dual-Spark `deepseek-v4.1-flash-1214` recipe. Requires the model directory mounted at `/model`.
+- **[deepseek-v4.1-flash-1214-spark/](mods/deepseek-v4.1-flash-1214-spark/README.md)**: Vendored `avifenesh/drinkme` patch groups (rank-block loader, 1214 chat, memory/prefill/decode/transport), the Spark EXL3 kernels, the sha256-pinned 1214 prompt encoder, and the prebuild step. The regular `Dockerfile` bakes them into the `vllm-node-dsv41-exl3` image when the build's vLLM tree is the pinned commit `6e517b15...` (self-gating; see `docker/patches/dsv41-exl3/`); `run.sh` also applies them at container start when pulling the published `ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image instead. Requires the model directory mounted at `/model` for the runtime flow.
 - **dspark-instanttensor/**: Filters embedded `mtp.*` DSpark draft weights before InstantTensor or safetensors I/O, preventing a second full-checkpoint load.
 - **gpu-mem-util-gb/**: Adds experimental `--gpu-memory-utilization-gb` support.
 - **kv-cache-prealloc-cleanup/**: Applies model-specific manual KV-cache startup tweaks: skip CUDA graph profiling when disabled by env and allow `--gpu-memory-utilization-gb` with `--kv-cache-memory-bytes`.

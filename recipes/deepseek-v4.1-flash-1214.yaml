@@ -1,16 +1,29 @@
 # Recipe: DeepSeek-V4.1-Flash-1214 EXL3 (dual DGX Spark)
 #
 # EXPERIMENTAL. Serves the DeepSeek-V4.1-Flash-1214 EXL3 trellis quantization
-# on two 128 GB DGX Sparks (GB10) with vLLM TP2, wrapping the measured
-# dual-Spark stack from avifenesh/drinkme (serve/deepseek-1214-spark @
-# 81b9992) on the pinned ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark
-# image. See docs/research/deepseek-v4.1-flash-1214.md for the full analysis.
+# on two 128 GB DGX Sparks (GB10) with vLLM TP2, using the regular-lane
+# image built with the DSV4.1-EXL3 patchset: --vllm-ref pins the upstream
+# vLLM tree (6e517b15) the sudoingX patches are anchored to, which switches
+# on docker/patches/dsv41-exl3 plus the runner's EXL3 component block
+# (ExLlamaV3, vllm_exl3_moe plugin, the vendored avifenesh/drinkme 1214
+# layer, precompiled JIT extensions). No separate lane or flag exists: every
+# other build of the regular Dockerfile is unaffected. See
+# docs/research/deepseek-v4.1-flash-1214.md for the full analysis.
 #
 # Why not the native checkpoint: deepseek-ai/DeepSeek-V4.1-Flash-1214 is
 # ~475 GiB (~189 GiB of it Engram tables). Even with the Engram tables on
 # NVMe, TP2 resident weights are ~143-145 GiB per rank against ~121.7 GiB
 # usable per Spark, so native V4.1 needs >= 3 Sparks (see the 3x/4x recipes).
 # This recipe uses the EXL3 2.8 bpw routed-expert quantization instead.
+#
+# Fidelity notes (first live build may need tuning; all fail loudly):
+#   - The torch pins mirror the measured stack's base image (torch 2.13.0).
+#   - FlashInfer is not pinned here: the regular lane builds it from its
+#     default ref. If vLLM 6e517b15 expects an older FlashInfer API, the
+#     build/startup error names the missing symbol; pin --flashinfer-ref.
+#   - The regular lane's own builder patches are main-anchored; at the older
+#     pinned ref one of them may need an anchor refresh (they fail the build
+#     before compilation, so failures are early and loud).
 #
 # Model setup (one time, on BOTH Sparks; ~407 GB per Spark):
 #   hf download Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw \
@@ -21,13 +34,14 @@
 #     --revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
 #     --local-dir "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
 #
-# Launch (the model directory must be mounted at /model; the mod installs the
-# pinned 1214 prompt encoder and prebuilds the JIT kernels from it):
+# Launch (the model directory must be mounted at /model):
 #   ./run-recipe.sh deepseek-v4.1-flash-1214 \
 #     -v "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw:/model:ro" --setup
 #
-# Recommended on Spark's shared memory (matches the upstream guard's 1.5 GiB
-# MemAvailable floor): add --earlyoom --earlyoom-args "-M 1572864,102400 -s 100 -r 60".
+# The first --setup build compiles vLLM and ExLlamaV3 from pinned sources on
+# the cluster head and takes hours; later builds reuse BuildKit caches.
+# Recommended on Spark's shared memory: add --earlyoom with a 1.5 GiB
+# MemAvailable floor, e.g. --earlyoom-args "-M 1572864,102400 -s 100 -r 60".
 #
 # Vision profile (upstream tested: 1 image, 131072-token limit):
 #   ... -- --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 2048 \
@@ -36,15 +50,21 @@
 
 recipe_version: "1"
 name: DeepSeek-V4.1-Flash-1214 EXL3 (TP=2)
-description: vLLM serving the DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw checkpoint on a dual DGX Spark cluster (experimental; requires the pinned Sybil EXL3 image and a /model mount)
+description: vLLM serving the DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw checkpoint on a dual DGX Spark cluster (experimental; regular-lane image with the DSV4.1-EXL3 patchset pinned to vLLM 6e517b15)
 
-container: ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark:sha256-5817414f92e9bec0406dfc4575e16b282209f0cb1ead16fe53d51bac7ac9e9e4
-pull_image: true
+container: vllm-node-dsv41-exl3
+
+build_args:
+  - --vllm-ref
+  - 6e517b15c1833cf72a7f557ee32524d98682e617
+  - --torch-version
+  - "2.13.0"
+  - --torchvision-version
+  - "0.28.0"
+  - --torchaudio-version
+  - "2.11.0"
 
 cluster_only: true
-
-mods:
-  - mods/deepseek-v4.1-flash-1214-spark
 
 defaults:
   port: 8000
@@ -66,10 +86,13 @@ defaults:
 env:
   HF_HUB_OFFLINE: "1"
   PYTHONDONTWRITEBYTECODE: "1"
-  # Keep JIT extension builds on the host-mounted vLLM cache directory so the
-  # first-launch compile is reused on later launches.
-  TORCH_EXTENSIONS_DIR: "/root/.cache/vllm/torch_extensions"
+  # The lane image bakes its JIT extensions into /root/.cache/torch_extensions;
+  # MAX_JOBS bounds any runtime JIT rebuild. SPARK_*_SOURCE and
+  # FLASHINFER_AUTOTUNE_DIR point at the paths the image build installs.
   MAX_JOBS: "4"
+  SPARK_SIGN_SOURCE_DIR: "/opt/dsv41-1214-spark/kernels/spark_signs"
+  SPARK_PFX_SOURCE: "/opt/dsv41-1214-spark/kernels/spark_pfx"
+  FLASHINFER_AUTOTUNE_DIR: "/opt/fi_dec16"
   VLLM_DISABLED_KERNELS: "FlashInferCutlassMxfp8LinearKernel"
   VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
   VLLM_EXL3_MOE_PARALLEL_GROUPS: "1"
@@ -91,12 +114,9 @@ env:
   VLLM_DSPARK_DEPTH_POLICY: "conf"
   VLLM_DSPARK_ROUND_MS: "28.90,32.85,36.57,40.13,42.62,45.69"
   VLLM_DSPARK_DRAFT_MS: "0"
-  VLLM_DSPARK_MARKOV_CACHE: "/opt/dsv41/recipe/data/dspark/markov_top_tokens.json"
+  VLLM_DSPARK_MARKOV_CACHE: "/opt/dsv41-1214/data/markov_top_tokens.json"
   VLLM_DSPARK_MARKOV_CACHE_ROWS: "2048"
   VLLM_DSPARK_LOCAL_ARGMAX: "0"
-  FLASHINFER_AUTOTUNE_DIR: "/opt/fi_dec16"
-  SPARK_SIGN_SOURCE_DIR: "/opt/dsv41-1214-spark/kernels/spark_signs"
-  SPARK_PFX_SOURCE: "/opt/dsv41-1214-spark/kernels/spark_pfx"
   # TP_SOCKET_IFNAME is intentionally not set here: launch-cluster.sh exports
   # it from the saved .env (ETH_IF from autodiscovery) for every recipe.
   NCCL_CROSS_NIC: "0"

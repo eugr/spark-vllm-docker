@@ -1,19 +1,40 @@
 # DeepSeek-V4.1-Flash-1214 EXL3 dual-Spark stack
 
-Runtime mod that turns the pinned Sybil/sudoingX serving image into a working
-DeepSeek-V4.1-Flash-1214 EXL3 server for a dual DGX Spark (2x GB10) cluster.
-Used by `recipes/deepseek-v4.1-flash-1214.yaml`.
+The vendored runtime stack that makes a pinned EXL3-capable vLLM image serve
+DeepSeek-V4.1-Flash-1214 on a dual DGX Spark (2x GB10) cluster. It has two
+consumers:
+
+1. **Build time (primary)** — the regular `Dockerfile`'s runner stage bakes
+   this directory's patches, kernels, encoder, and `prebuild_image.py` into
+   the `vllm-node-dsv41-exl3` image when the build's vLLM tree is the pinned
+   commit `6e517b15c1833cf72a7f557ee32524d98682e617` (self-gating: the
+   builder applies the series only on that tree, and the runner builds the
+   EXL3 components only when the wheel's `.vllm-commit` matches; see
+   `docker/patches/dsv41-exl3/`). The six patch groups are applied with GNU
+   `patch --forward --fuzz=0` and verified against the `before/after.sha256`
+   manifests with the three files the regular lane's own builder patches
+   legitimately change excluded (`docker/patches/dsv41-exl3/manifest-exclusions.txt`);
+   the excluded files stay fail-closed through patch's own context matching.
+   The kernel modules and sources are installed at stable paths, the pinned
+   1214 prompt encoder is installed, and `prebuild_image.py` precompiles the
+   JIT extensions into the image-baked cache.
+   `recipes/deepseek-v4.1-flash-1214.yaml` uses this flow.
+2. **Runtime (fallback)** — `run.sh` applies the same steps at container
+   start (with the full, unfiltered manifest verification) for the
+   alternative flow that pulls the published
+   `ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image instead of
+   building one.
 
 The native `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint (~475 GiB, ~189 GiB
 of it Engram tables) cannot fit two 128 GB Sparks: with the Engram tables on
 NVMe the resident weights are still ~143-145 GiB per TP2 rank against ~121.7 GiB
-usable memory. This recipe therefore serves the EXL3 trellis quantization
+usable memory. This stack therefore serves the EXL3 trellis quantization
 (`Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw`, ~190 GiB core weights) plus
 the two native Engram shards from `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
 
-## What it does
+## What the stack does
 
-Applied to a freshly created container, in order:
+Applied in order (at image build or container start):
 
 1. Verifies the installed vLLM/plugin sources against `before.sha256` (fails
    closed on any image other than the pinned one).
@@ -30,26 +51,26 @@ Applied to a freshly created container, in order:
    reused across launches.
 5. Installs the Spark kernel modules (`spark_dense.py`, `spark_pfx.py`,
    `spark_sign_views.py`) into site-packages and their CUDA/C++ sources under
-   `/opt/dsv41-1214-spark/kernels/` (the recipe env points
-   `SPARK_PFX_SOURCE`/`SPARK_SIGN_SOURCE_DIR` there).
-6. Installs the pinned 1214 prompt encoder from `/model/encoding/encoding.py`
-   (sha256-checked) as `vllm/tokenizers/deepseek_v41_encoding.py`.
+   `/opt/dsv41-1214-spark/kernels/` (`SPARK_PFX_SOURCE`/`SPARK_SIGN_SOURCE_DIR`
+   point there; the lane image sets both).
+6. Installs the pinned 1214 prompt encoder. Runtime flow: copies
+   `/model/encoding/encoding.py` (sha256-checked) into the vLLM package.
+   Build flow: installs the vendored `encoder/encoding.py` (same sha256,
+   verified at build time).
 7. Installs the sm_121 FlashInfer sparse-MLA decode table at
-   `/opt/fi_dec16/sparse_mla_sm120_cpb.json` (the recipe sets
-   `FLASHINFER_AUTOTUNE_DIR=/opt/fi_dec16`).
-8. Runs `prebuild.py`: JIT-compiles all extensions (plugin kernels, Engram disk
-   reader, Spark kernels) and runs `check_scratch.py`, a bit-exactness check of
-   the prompt kernels against the reference path. Compilation happens before
-   the engine loads weights so nvcc has headroom on unified memory. Builds
-   cache under `TORCH_EXTENSIONS_DIR`; the recipe points it at the host-mounted
-   `~/.cache/vllm/torch_extensions`, so only the first launch on a node pays
-   the ~5-minute compile.
-
-`check_scratch.py` reads `/model/exl3_moe_plan.json` and
-`/model/model-exl3-L00.safetensors`, so the model mount must exist when the mod
-runs. The mod fails fast with instructions if `/model` is missing.
+   `/opt/fi_dec16/sparse_mla_sm120_cpb.json` (`FLASHINFER_AUTOTUNE_DIR`).
+8. Compiles the JIT extensions (plugin kernels, Engram disk reader, Spark
+   kernels) before the engine loads ~95 GiB of weights, so nvcc has headroom
+   on unified memory. Build flow: `prebuild_image.py` compiles everything into
+   the image-baked `TORCH_EXTENSIONS_DIR` (no GPU needed). Runtime flow:
+   `prebuild.py` additionally runs `check_scratch.py`, a bit-exactness check of
+   the prompt kernels against the reference path, which needs a GPU and the
+   mounted model (`/model/exl3_moe_plan.json`,
+   `/model/model-exl3-L00.safetensors`).
 
 ## Requirements
+
+Runtime flow only:
 
 - **Image**: `ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` pinned to
   digest `5817414f92e9bec0406dfc4575e16b282209f0cb1ead16fe53d51bac7ac9e9e4`
@@ -57,29 +78,34 @@ runs. The mod fails fast with instructions if `/model` is missing.
   `6e517b15c1833cf72a7f557ee32524d98682e617` compiled for `12.1a`, ExLlamaV3
   v1.6.0 `151539c77abc7ab7425d30da7a4e8e3c5c154e7b`, and the sudoingX
   `vllm_exl3_moe` plugin (`cc59c3609e8e671418f39eb92aa16b0e4f770b77`). It is
-  linux/arm64 only.
+  linux/arm64 only. The lane image (`vllm-node-dsv41-exl3`) reproduces this
+  stack from checksum-pinned archives and adds the layer below.
 - **Model directory** mounted read-only at `/model` containing:
   - `Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` (all files), and
   - `model-00047-of-00048.safetensors` + `model-00048-of-00048.safetensors`
     from `deepseek-ai/DeepSeek-V4.1-Flash-1214` (the ~203 GB Engram tables),
     placed in the same directory.
-  About 407 GB per Spark. `encoding/encoding.py` must match the pinned sha256
-  in `run.sh`; a different 1214 revision will fail the check by design.
+  About 407 GB per Spark. `encoding/encoding.py` must match the pinned sha256;
+  a different 1214 revision will fail the check by design.
 - **Hardware**: two DGX Sparks (GB10) with a RoCE link, ~112 GiB
   `MemAvailable` per idle node, local NVMe for the weights.
 
 ## Provenance and licensing
 
-Vendored verbatim (except `run.sh`, which adapts upstream's `install.sh` plus
-the `build`/prebuild step to this repository's mod flow) from:
+Vendored verbatim (except `run.sh` and `prebuild_image.py`, which adapt
+upstream's `install.sh`, `build`/prebuild step, and `prebuild.py` to this
+repository's flows) from:
 
 - https://github.com/avifenesh/drinkme, branch `serve/deepseek-1214-spark`,
   commit `81b99921c5c4a6fc129dd4104ff96f83fa7b2c50`,
   `recipes/deepseek-1214-spark/` (patches, kernels, `prebuild.py`,
-  `check_scratch.py`, `before.sha256`, `after.sha256`, NOTICE files).
+  `check_scratch.py`, `before.sha256`, `after.sha256`, NOTICE files), and
+  `encoding/encoding.py` from the `Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw`
+  checkpoint (sha256 `bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f`).
 
 The drinkme recipe tree is Apache-2.0 (see `LICENSE.apache-2.0`). The vendored
 `NOTICE` and `NOTICE.tensorfold` carry the upstream sudoingX/TensorFold
 attribution; `LICENSE.exllamav3` is the ExLlamaV3 MIT notice for the kernel
 headers the plugins reference. The model checkpoint and the native Engram
-shards are DeepSeek's under MIT and are not redistributed here.
+shards are DeepSeek's under MIT and are not redistributed here. The encoder
+file is DeepSeek's reference encoding code (MIT).

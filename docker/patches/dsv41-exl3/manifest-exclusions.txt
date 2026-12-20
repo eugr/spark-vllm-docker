@@ -1,0 +1,13 @@
+# Files the regular lane's builder patches legitimately modify, excluded from
+# the build-time drinkme before/after.sha256 verification (the published Sybil
+# image tree this manifest describes does not contain these regular-lane
+# changes). Each file is still fail-closed: the drinkme patches apply with GNU
+# patch --forward --fuzz=0, which errors on any context mismatch.
+#
+# file                                          modified by (regular lane)
+# vllm/v1/worker/gpu_worker.py                 docker/patch_vllm_spark_kv_cache_cleanup.py
+# vllm/model_executor/layers/sparse_attn_indexer.py  docker/patch_vllm_sm120_cooperative_topk.py
+# vllm/v1/worker/gpu/attn_utils.py             docker/patch_vllm_diffusion_tensor_causal.py
+vllm/v1/worker/gpu_worker.py
+vllm/model_executor/layers/sparse_attn_indexer.py
+vllm/v1/worker/gpu/attn_utils.py

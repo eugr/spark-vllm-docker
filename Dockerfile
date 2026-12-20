@@ -384,9 +384,15 @@ ARG VLLM_APPLY_PRESET_PRS=""
 ARG VLLM_PRS=""
 ARG VLLM_PRESERVE_SM12X_TARGET=0
 ARG VLLM_PATCH_B12X_C128A_ALIGNMENT=0
+# The pinned vLLM tree the DeepSeek-V4.1-Flash EXL3 patchset is anchored to.
+# The series applies only when the checked-out tree matches, so every other
+# build is unaffected. Keep in sync with the runner stage's gate and
+# recipes/deepseek-v4.1-flash-1214.yaml.
+ARG DSV41_EXL3_VLLM_PIN=6e517b15c1833cf72a7f557ee32524d98682e617
 
 COPY docker/apply_patch_series.sh /tmp/apply_patch_series.sh
 COPY docker/patches/qwen3.8/vllm/ /tmp/regular-vllm/
+COPY docker/patches/dsv41-exl3/vllm/ /tmp/dsv41-exl3-vllm/
 
 # Numeric PR refs are resolved from vllm-project/vllm. Full GitHub PR URLs are
 # downloaded from the named repository, preserving that PR's own base range.
@@ -412,6 +418,21 @@ RUN set -eux; \
     esac; \
     bash /tmp/apply_patch_series.sh vllm "$VLLM_REPO" \
         "$VLLM_APPLY_REGULAR_PATCHES" /tmp/regular-vllm; \
+    # The DSV4.1-EXL3 series is self-gating: it applies only when the checked
+    # out tree is the pinned commit from the upstream repository. The series
+    # commits move HEAD, so record the requested commit here (before the
+    # series runs) for the runner stage's EXL3 component gate; the dump-refs
+    # step copies it into the wheel set.
+    DSV41_EXL3_SERIES_ENABLED=0; \
+    DSV41_REQUESTED_REPO="${VLLM_REPO%/}"; \
+    DSV41_REQUESTED_REPO="${DSV41_REQUESTED_REPO%.git}"; \
+    if [ "$(git rev-parse HEAD)" = "$DSV41_EXL3_VLLM_PIN" ] && \
+       [ "$DSV41_REQUESTED_REPO" = "https://github.com/vllm-project/vllm" ]; then \
+        DSV41_EXL3_SERIES_ENABLED=1; \
+        git rev-parse HEAD > /workspace/.dsv41-exl3-commit; \
+    fi; \
+    bash /tmp/apply_patch_series.sh vllm "$VLLM_REPO" \
+        "$DSV41_EXL3_SERIES_ENABLED" /tmp/dsv41-exl3-vllm; \
     for pr in $VLLM_SELECTED_PRESET_PRS $VLLM_PRS; do \
         case " $VLLM_ALL_PRS " in \
             *" $pr "*) ;; \
@@ -732,7 +753,10 @@ RUN if [ -f examples/features/structured_diffusion/structured_server.py ]; then 
 RUN \
     git rev-parse HEAD > /workspace/wheels/.vllm-commit && \
     git -C "$DEEPGEMM_SRC_DIR" rev-parse HEAD > /workspace/wheels/.deepgemm-commit && \
-    printf '%s\n' "$TORCH_CUDA_ARCH_LIST" > /workspace/wheels/.vllm-arch
+    printf '%s\n' "$TORCH_CUDA_ARCH_LIST" > /workspace/wheels/.vllm-arch && \
+    if [ -f /workspace/.dsv41-exl3-commit ]; then \
+        cp /workspace/.dsv41-exl3-commit /workspace/wheels/.dsv41-exl3-commit; \
+    fi
 
 # =========================================================
 # STAGE 5: vLLM Wheel Export
@@ -897,5 +921,88 @@ RUN python3 /tmp/torch-patches/patch_torch_schema_enumeration.py --installed
 RUN rm /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2 && \
     ln -s /usr/lib/aarch64-linux-gnu/libnccl.so.2 /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2
     
+# --- DeepSeek-V4.1-Flash EXL3 components (pinned vLLM tree only) ----------
+# Mirrors the published sybil-solutions deepseek-v4.1-flash-exl3-spark image
+# (ExLlamaV3 + vllm_exl3_moe plugin) and adds the avifenesh/drinkme 1214
+# layer vendored in mods/deepseek-v4.1-flash-1214-spark. The block runs only
+# when the wheel set carries the builder's .dsv41-exl3-commit marker for the
+# pinned tree (written before the series' patch commits move HEAD); every
+# other build skips it. See docker/patches/dsv41-exl3/README.md for
+# provenance and the manifest exclusion rules. Keep in sync with the builder
+# stage's gate and recipes/deepseek-v4.1-flash-1214.yaml.
+ARG DSV41_EXL3_VLLM_PIN=6e517b15c1833cf72a7f557ee32524d98682e617
+COPY docker/patches/dsv41-exl3/manifest-exclusions.txt /opt/dsv41-1214/manifest-exclusions.txt
+COPY mods/deepseek-v4.1-flash-1214-spark/before.sha256 mods/deepseek-v4.1-flash-1214-spark/after.sha256 /opt/dsv41-1214/
+COPY mods/deepseek-v4.1-flash-1214-spark/patches/ /opt/dsv41-1214/patches/
+COPY mods/deepseek-v4.1-flash-1214-spark/kernels/ /opt/dsv41-1214/kernels-src/
+COPY mods/deepseek-v4.1-flash-1214-spark/encoder/ /opt/dsv41-1214/encoder/
+COPY mods/deepseek-v4.1-flash-1214-spark/prebuild_image.py /opt/dsv41-1214/prebuild_image.py
+RUN --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
+    if [ -f /workspace/vllm-wheels/.dsv41-exl3-commit ] && \
+       [ "$(cat /workspace/vllm-wheels/.dsv41-exl3-commit)" = "$DSV41_EXL3_VLLM_PIN" ]; then set -eu; \
+    SITE=$(python3 -c "import vllm, os; print(os.path.dirname(os.path.dirname(vllm.__file__)))"); \
+    \
+    # ExLlamaV3 v1.6.0 (MIT) with the EXL3 trellis extension for GB10.
+    git clone https://github.com/turboderp-org/exllamav3.git /tmp/exllamav3; \
+    git -C /tmp/exllamav3 checkout 151539c77abc7ab7425d30da7a4e8e3c5c154e7b; \
+    python3 -m pip install --no-build-isolation --no-deps /tmp/exllamav3; \
+    missing=$(python3 -c "import importlib.util as u; print(' '.join(m for m in ('marisa_trie', 'llguidance', 'pydantic', 'rich', 'yaml') if u.find_spec(m) is None))"); \
+    if [ -n "$missing" ]; then python3 -m pip install $(echo $missing | sed 's/yaml/pyyaml/; s/marisa_trie/marisa-trie/'); fi; \
+    python3 -c "import exllamav3, exllamav3_ext; assert hasattr(exllamav3_ext, 'exl3_moe'); print('exllamav3 ok')"; \
+    rm -rf /tmp/exllamav3; \
+    \
+    # sudoingX recipe archive (Apache-2.0, includes TensorFold code): the
+    # vllm_exl3_moe plugin and the sm_121 FlashInfer sparse-MLA decode table.
+    git clone https://github.com/sudoingX/dgx-spark-deepseek-v41.git /tmp/dsv41-recipe; \
+    git -C /tmp/dsv41-recipe checkout cc59c3609e8e671418f39eb92aa16b0e4f770b77; \
+    cp -r /tmp/dsv41-recipe/patches/exl3_moe /tmp/plugin; \
+    cd /tmp/plugin; \
+    python3 -m pip wheel --no-deps --no-build-isolation -w /tmp/plugin-wheel . >/dev/null; \
+    python3 -m pip install --no-deps /tmp/plugin-wheel/vllm_exl3_moe-*.whl; \
+    python3 -c "import importlib.metadata as m; eps = [e.name for e in m.entry_points(group='vllm.general_plugins')]; assert 'exl3_moe' in eps, eps; print('plugin entry point ok', eps)"; \
+    mkdir -p /opt/fi_dec16; \
+    cp /tmp/dsv41-recipe/data/flashinfer/sparse_mla_sm120_cpb.gb10_dec16.json /opt/fi_dec16/sparse_mla_sm120_cpb.json; \
+    mkdir -p /opt/dsv41-1214/data; \
+    cp /tmp/dsv41-recipe/data/dspark/markov_top_tokens.json /opt/dsv41-1214/data/; \
+    cd /; \
+    rm -rf /tmp/plugin /tmp/plugin-wheel /tmp/dsv41-recipe; \
+    \
+    # drinkme 1214 layer (Apache-2.0), vendored in the mod directory. The
+    # sha256 manifests describe the published Sybil tree; the regular lane's
+    # own builder patches legitimately change three of its files (listed in
+    # manifest-exclusions.txt), so those are excluded from the check and stay
+    # fail-closed through GNU patch's own context matching.
+    grep -v '^#' /opt/dsv41-1214/manifest-exclusions.txt > /tmp/manifest-exclusions.patterns; \
+    grep -v -F -f /tmp/manifest-exclusions.patterns /opt/dsv41-1214/before.sha256 > /tmp/before.filtered.sha256; \
+    cd "$SITE" && sha256sum --quiet -c /tmp/before.filtered.sha256; \
+    cd /; \
+    for p in /opt/dsv41-1214/patches/*.patch; do \
+        patch --quiet --batch --forward --fuzz=0 -p1 -d "$SITE" < "$p"; \
+    done; \
+    grep -v -F -f /tmp/manifest-exclusions.patterns /opt/dsv41-1214/after.sha256 > /tmp/after.filtered.sha256; \
+    cd "$SITE" && sha256sum --quiet -c /tmp/after.filtered.sha256; \
+    cd /; \
+    touch -d @1767225600 \
+        "$SITE/vllm_exl3_moe/csrc/exl3_mrow.cu" \
+        "$SITE/vllm_exl3_moe/csrc/exl3_rdma.cu" \
+        "$SITE/vllm_exl3_moe/csrc/exl3_smoe.cu"; \
+    cp /opt/dsv41-1214/kernels-src/spark_dense.py \
+       /opt/dsv41-1214/kernels-src/spark_pfx.py \
+       /opt/dsv41-1214/kernels-src/spark_sign_views.py "$SITE/"; \
+    mkdir -p /opt/dsv41-1214-spark/kernels; \
+    cp -R /opt/dsv41-1214/kernels-src/spark_pfx \
+       /opt/dsv41-1214/kernels-src/spark_signs /opt/dsv41-1214-spark/kernels/; \
+    cd /opt/dsv41-1214/encoder && sha256sum --quiet -c encoder.sha256; \
+    cp /opt/dsv41-1214/encoder/encoding.py "$SITE/vllm/tokenizers/deepseek_v41_encoding.py"; \
+    cd /; \
+    rm -f /tmp/manifest-exclusions.patterns /tmp/before.filtered.sha256 /tmp/after.filtered.sha256; \
+    \
+    # Precompile the JIT extensions into the image-baked cache (no GPU needed;
+    # the runtime check_scratch verification stays with the drinkme flow).
+    SPARK_SIGN_SOURCE_DIR=/opt/dsv41-1214-spark/kernels/spark_signs \
+    SPARK_PFX_SOURCE=/opt/dsv41-1214-spark/kernels/spark_pfx \
+    python3 /opt/dsv41-1214/prebuild_image.py; \
+    fi
+
 # Build metadata (generated by build-and-copy.sh)
 COPY build-metadata.yaml /workspace/build-metadata.yaml
