@@ -97,9 +97,8 @@ env:
   FLASHINFER_AUTOTUNE_DIR: "/opt/fi_dec16"
   SPARK_SIGN_SOURCE_DIR: "/opt/dsv41-1214-spark/kernels/spark_signs"
   SPARK_PFX_SOURCE: "/opt/dsv41-1214-spark/kernels/spark_pfx"
-  # Spark CX7 fabric netdev; override with -e TP_SOCKET_IFNAME=<iface> if your
-  # fabric uses a different interface.
-  TP_SOCKET_IFNAME: "enp1s0f0np0"
+  # TP_SOCKET_IFNAME is intentionally not set here: launch-cluster.sh exports
+  # it from the saved .env (ETH_IF from autodiscovery) for every recipe.
   NCCL_CROSS_NIC: "0"
   NCCL_IB_DISABLE: "0"
   NCCL_NET: "IB"
