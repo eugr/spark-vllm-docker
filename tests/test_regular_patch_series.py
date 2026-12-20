@@ -910,7 +910,7 @@ class PatchSeriesTests(unittest.TestCase):
         _, updated = self.apply_upstream_excerpt(
             "02-pr5943.patch", "flashinfer/gemm/gemm_base.py",
             "flashinfer_mxfp8_requirement_upstream.py",
-            ("+@supported_compute_capability([100, 103, 107, 120, 121])",),
+            ("+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])",),
             project="flashinfer",
         )
         import builtins
@@ -926,17 +926,24 @@ class PatchSeriesTests(unittest.TestCase):
             "torch": SimpleNamespace(bfloat16="bf16"),
             "supported_compute_capability": lambda caps: lambda fn: fn,
             "is_sm12x_supported": lambda device: device in (120, 121),
+            "get_compute_capability": lambda device: divmod(device, 10),
             "_check_cute_dsl_availability": Mock(), "_check_cute_dsl_arch": Mock(),
         }
         exec("from __future__ import annotations\n" + updated, namespace)
         requirement = namespace["_cute_dsl_gemm_mxfp8_requirement"]
         scales = SimpleNamespace(ndim=1)
-        for arch in (100, 107, 120, 121):
+        for arch in (80, 86, 87, 89, 100, 107, 120, 121):
             for invariant in (False, True):
                 with self.subTest(arch=arch, invariant=invariant):
                     check.reset_mock()
+                    arch_check = namespace["_check_cute_dsl_arch"]
+                    arch_check.reset_mock()
                     a, b = SimpleNamespace(device=arch), object()
                     self.assertTrue(requirement(a, b, scales, scales, batch_invariant=invariant))
+                    if arch // 10 == 8:
+                        arch_check.assert_not_called()
+                    else:
+                        arch_check.assert_called_once_with(arch)
                     if arch in (120, 121):
                         check.assert_called_once_with(a, b, scales, scales, None, "bf16", True)
                     else:
