@@ -342,6 +342,37 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-20
+
+#### Experimental DeepSeek-V4.1-Flash-1214 EXL3 recipe for dual Sparks
+
+Added `recipes/deepseek-v4.1-flash-1214.yaml`, which serves
+`Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw` on two DGX Sparks with vLLM
+TP2. The native `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint cannot fit
+two Sparks: even with the Engram tables on NVMe, TP2 resident weights are
+~143-145 GiB per rank against ~121.7 GiB usable memory, which is why the
+native V4.1 recipes remain 3x/4x-only.
+
+The recipe wraps the proven dual-Spark stack from `avifenesh/drinkme`
+(`serve/deepseek-1214-spark` @ `81b9992`): it pulls the pinned
+`ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image and applies the
+new `mods/deepseek-v4.1-flash-1214-spark` mod (vendored patch groups, Spark
+EXL3 kernels, and the prebuild step, with Apache-2.0 attribution) to each
+fresh container. The model directory must contain the EXL3 checkpoint plus the
+native Engram shards 47-48 from `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+(~407 GB per Spark) and be mounted read-only at `/model`:
+
+```bash
+./run-recipe.sh deepseek-v4.1-flash-1214 \
+  -v "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw:/model:ro" --setup
+```
+
+Experimental: dry-run validated in this repo, not yet tested on live Sparks.
+It reproduces the upstream recipe's measured configuration (DSpark k=5,
+disk-backed Engram tables) with a 512K-token context default; upstream
+measured a 1M-token text profile. See
+`docs/research/deepseek-v4.1-flash-1214.md` for the full analysis.
+
 ### 2026-12-18
 
 Regular and B12X builds now use CUTLASS DSL 4.8.0, matching vLLM and
@@ -2467,6 +2498,7 @@ The repository includes several pre-configured mods in the `mods/` directory:
 - **fix-qwen3-coder-next/**: Qwen3-Coder-Next runtime and performance fixes.
 - **[qwen4/](mods/qwen4/README.md)**: Adds Qwen4 checkpoint registration, native chat rendering, reasoning, and tool calling.
 - **radixark-dspark/**: Routes Qwen DSpark checkpoints such as `RadixArk/Qwen3.8-27B-DSpark` to vLLM's Qwen3 DSpark loader instead of the DeepSeek-V4 loader.
+- **[deepseek-v4.1-flash-1214-spark/](mods/deepseek-v4.1-flash-1214-spark/README.md)**: Applies vendored `avifenesh/drinkme` patch groups (rank-block loader, 1214 chat, memory/prefill/decode/transport), the Spark EXL3 kernels, and the prebuild/scratch-check step to the pinned `ghcr.io/sybil-solutions/deepseek-v4.1-flash-exl3-spark` image, enabling the dual-Spark `deepseek-v4.1-flash-1214` recipe. Requires the model directory mounted at `/model`.
 - **dspark-instanttensor/**: Filters embedded `mtp.*` DSpark draft weights before InstantTensor or safetensors I/O, preventing a second full-checkpoint load.
 - **gpu-mem-util-gb/**: Adds experimental `--gpu-memory-utilization-gb` support.
 - **kv-cache-prealloc-cleanup/**: Applies model-specific manual KV-cache startup tweaks: skip CUDA graph profiling when disabled by env and allow `--gpu-memory-utilization-gb` with `--kv-cache-memory-bytes`.

@@ -1,0 +1,843 @@
+--- a/vllm_exl3_moe/csrc/exl3_mrow.cu
++++ b/vllm_exl3_moe/csrc/exl3_mrow.cu
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: Apache-2.0
+-// exl3_mrow: EXL3 linears (mul1 codebook, K = 2..6) at decode sizes (1..16 rows), several linears per launch.
++// exl3_mrow: EXL3 linears (mul1 codebook, K = 2..6) at decode sizes (1..64 rows), several linears per launch.
+ //
+ // One work item = one problem (linear) x one 128-column output block x one k-slice. Eight consumer warps (one 16-column
+ // tile each) transform the item's slice of the input (bf16 -> * suh -> 128-wide Hadamard -> fp16 in shared memory),
+@@ -16,6 +16,20 @@
+ //
+ // The trellis decode it uses (exl3_common.cuh) is adapted from exllamav3 v1.6.0, MIT License, Copyright (c) 2025
+ // Turboderp; the notice is in LICENSE.exllamav3 next to this file.
++//
++// Rows: the input rows are held as RX = 8, 16, 32, 48 or 64 fp16 rows (m16 tiles of the A operand; 8 = the lower half of
++// one tile, the upper half zero registers). Each decoded B fragment feeds one mma.sync per m16 tile, so a weight tile is
++// read from DRAM and decoded once for up to 64 rows: verify batches past 16 rows (4 users x 6 tokens = 24, 8 x 6 = 48)
++// cost the same weight bytes as 16 rows instead of falling back to exllamav3's exl3_gemm. Each m16 tile accumulates in
++// its own registers in the same k order and the k-slices (pick_ks, independent of m) are summed in the same order, so
++// a row's output does not depend on how many rows share the launch: m <= 16 gives the bits of the 16-row kernel.
++// At 32 and more rows (RX >= MROW_XH_MIN) two things change, both timed on the RTX 5090 (Oct 29, mrow64 scratch): the
++// input transform runs once per launch in mrow_xform and blocks only copy its fp16 rows (in-block staging repeats it
++// in every output block and was half the time at 64 rows), and the k-slice is staged in chunks of kc columns sized so
++// MROW_BPS = 2 blocks share an SM (one 32-row block with a whole 640-column slice took over half an SM: two serial
++// waves); a chunk is staged between two consumer barriers while the producer keeps the ring full. Full m16 tiles load
++// their A fragments with ldmatrix (the same values, 4x fewer shared-memory instructions). 1..16 rows keep the 16-row
++// kernel's staging, register count (64) and bits.
+ 
+ #include <torch/extension.h>
+ #include <c10/cuda/CUDAStream.h>
+@@ -28,6 +42,8 @@
+ #include "exl3_launch.h"
+ 
+ #include <algorithm>
++#include <map>
++#include <utility>
+ #include <vector>
+ 
+ namespace {
+@@ -38,7 +54,7 @@
+ constexpr int WARPS = 8;         // consumer warps, one 16-column tile each
+ constexpr int CONSUMER_THREADS = WARPS * 32;
+ constexpr int THREADS = CONSUMER_THREADS + 32;   // + the producer warp
+-constexpr int MAX_M = 16;
++constexpr int MAX_M = 64;
+ constexpr int MAX_P = 8;
+ #ifndef MROW_MAX_KS
+ #define MROW_MAX_KS 2048
+@@ -48,6 +64,15 @@
+ #endif
+ #ifndef MROW_MINB
+ #define MROW_MINB 1
++#endif
++#ifndef MROW_BPS
++#define MROW_BPS 2       // blocks per SM the k-slice chunk is sized for at 32 and more rows (registers capped to match)
++#endif
++#ifndef MROW_XB
++#define MROW_XB 4        // staging tasks per warp with loads in flight (in-kernel transform)
++#endif
++#ifndef MROW_XH_MIN
++#define MROW_XH_MIN 32   // RX at and above which the input transform runs once per launch in mrow_xform
+ #endif
+ #ifndef MROW_L2PF
+ #define MROW_L2PF 0      // k-rows of the item's weights past the ring prefetched into L2 before griddep_wait (0 = off)
+@@ -73,6 +98,7 @@
+     int ks, n_slices, n_blocks;
+     int item_start;              // first work item of this problem
+     long long ws_off;            // float offset of this problem's k-slice partials ([n_slices][MAX_M][n])
++    long long xh_off;            // half offset of this problem's transformed input rows ([MAX_M][k], mrow_xform)
+     int ctr_off;                 // offset of this problem's per-output-block counters
+ };
+ 
+@@ -84,16 +110,23 @@
+     int ks_max;                  // widest k-slice in the group: the shared-memory input rows are this wide
+ };
+ 
+-// shared memory per block: the transformed input [rows][ks_max + SX_PAD] halves, then the trellis ring (PIPE stages of
+-// 8 tiles), which the epilogue's [rows][128] fp32 partial reuses
+-__host__ __device__ constexpr int smem_sx_bytes(int rows, int ks_max) { return ((rows * (ks_max + SX_PAD) * 2 + 15) / 16) * 16; }
++// shared memory per block: the transformed input [rows][kc + SX_PAD] halves (kc = the staged chunk of the k-slice),
++// then the trellis ring (PIPE stages of 8 tiles); the epilogue's [rows][128] fp32 partial reuses both from the start
++// once every stage is consumed (64 rows need 32 KB, more than a K = 2 ring)
++__host__ __device__ constexpr int smem_sx_bytes(int rows, int kc) { return ((rows * (kc + SX_PAD) * 2 + 15) / 16) * 16; }
+ __host__ __device__ constexpr int smem_ring_bytes(int K) { return WARPS * PIPE * 32 * K; }
+-__host__ __device__ constexpr int smem_bytes(int K, int rows, int ks_max)
+-{
+-    return smem_sx_bytes(rows, ks_max) + (smem_ring_bytes(K) > rows * NB * 4 ? smem_ring_bytes(K) : rows * NB * 4);
++__host__ __device__ constexpr int smem_bytes(int K, int rows, int kc)
++{
++    return smem_sx_bytes(rows, kc) + smem_ring_bytes(K) > rows * NB * 4 ? smem_sx_bytes(rows, kc) + smem_ring_bytes(K)
++                                                                        : rows * NB * 4;
+ }
+ 
+ // mbarrier / TMA helpers, tile decode, mma and Hadamard: exl3_common.cuh
++__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], uint32_t addr)
++{
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
++}
+ __device__ __forceinline__ void consumer_sync() { asm volatile("bar.sync 1, %0;\n" :: "n"(CONSUMER_THREADS) : "memory"); }
+ 
+ // one stage (SB bytes, contiguous) by the producer warp's 32 lanes in 16-byte cp.async pieces; the stage's mbarrier
+@@ -115,16 +148,70 @@
+     cp_async_arrive_noinc(smem_u32(bar));
+ }
+ 
+-// M16: 9..16 rows (two 8-row halves of the m16 fragment); otherwise 1..8 rows, the upper half of A is zero registers
+-template <int K, bool M16>
+-__global__ void __launch_bounds__(THREADS, MROW_MINB) mrow_kernel
++// one lane's 4 inputs of a 128-wide row block: x * suh, Hadamard over the warp, normalised, fp16 (the input transform;
++// the in-kernel staging and mrow_xform share it, so both give the same bits)
++__device__ __forceinline__ uint2 xform4(uint2 xv, uint2 hv, int lane)
++{
++    const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
++    const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
++    const float2 h01 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
++    const float2 h23 = __half22float2(*reinterpret_cast<const half2*>(&hv.y));
++    float v[4] = {x01.x * h01.x, x01.y * h01.y, x23.x * h23.x, x23.y * h23.y};
++    had128(v, lane);
++    const half2 o01 = __floats2half2_rn(v[0] * RSQRT128, v[1] * RSQRT128);
++    const half2 o23 = __floats2half2_rn(v[2] * RSQRT128, v[3] * RSQRT128);
++    uint2 ov;
++    ov.x = *reinterpret_cast<const uint32_t*>(&o01);
++    ov.y = *reinterpret_cast<const uint32_t*>(&o23);
++    return ov;
++}
++
++// The input transform once per launch, for 32 and more rows: one warp per (problem, row, 128 block), fp16 rows into
++// xh ([MAX_M][k] per problem). In-kernel staging repeats the whole m x ks transform in every output block of a k-slice
++// (128 blocks for wq_b), which at 64 rows was half of the kernel's time on the 5090 (timing ablation, Oct 29); the main
++// kernel then only copies rows. Launched before it under PDL, so the main kernel's weight prefetch overlaps it.
++constexpr int XF_WARPS = 8;
++__global__ void __launch_bounds__(XF_WARPS * 32) mrow_xform
+ (
+-    const __nv_bfloat16* __restrict__ x, int x_stride,
++    const __nv_bfloat16* __restrict__ x, int x_stride, int m, half* __restrict__ xh, const __grid_constant__ Group g
++)
++{
++    griddep_wait();                      // x comes from the previous kernel
++    griddep_launch();                    // the main kernel waits for this grid to complete before it reads xh
++    const int lane = threadIdx.x % 32;
++    int t = blockIdx.x * XF_WARPS + threadIdx.x / 32;
++    int pi = 0;
++    #pragma unroll 1
++    for (; pi < g.n_problems; ++pi)
++    {
++        const int nt = m * (g.p[pi].k / 128);
++        if (t < nt) break;
++        t -= nt;
++    }
++    if (pi == g.n_problems) return;
++    const Problem& P = g.p[pi];
++    const int kb = P.k / 128;
++    const int r = t / kb;
++    const int c = (t % kb) * 128 + lane * 4;
++    const uint2 xv = *reinterpret_cast<const uint2*>(x + (size_t) r * x_stride + P.x_col + c);
++    const uint2 hv = *reinterpret_cast<const uint2*>(P.suh + c);
++    *reinterpret_cast<uint2*>(xh + P.xh_off + (size_t) r * P.k + c) = xform4(xv, hv, lane);
++}
++
++// RX input rows in shared memory: 8 (1..8 rows, the upper half of the m16 A fragment is zero registers) or 16 / 32 / 48 /
++// 64 (MT = RX / 16 full m16 tiles); kc = columns of the k-slice staged at a time (a multiple of 128). XH: the rows come
++// transformed from mrow_xform's xh and are only copied (cp.async), else each block transforms them itself.
++template <int K, int RX, bool XH>
++__global__ void __launch_bounds__(THREADS, RX >= 32 ? MROW_BPS : MROW_MINB) mrow_kernel
++(
++    const __nv_bfloat16* __restrict__ x, int x_stride, const half* __restrict__ xh,
+     __nv_bfloat16* __restrict__ out, int out_stride,
+-    int m, float* __restrict__ ws, int* __restrict__ ctr, const __grid_constant__ Group g
++    int m, int kc, float* __restrict__ ws, int* __restrict__ ctr, const __grid_constant__ Group g
+ )
+ {
+-    constexpr int RX = M16 ? 16 : 8;     // input rows held in shared memory
++    static_assert(RX == 8 || (RX % 16 == 0 && RX <= MAX_M), "RX: 8, 16, 32, 48 or 64");
++    constexpr bool HALF = RX == 8;
++    constexpr int MT = HALF ? 1 : RX / 16;   // m16 tiles
+     constexpr int TB = 32 * K;           // bytes per 16x16 trellis tile
+     constexpr int SB = WARPS * TB;       // bytes per stage: the item's 8 tiles of one k-row, contiguous in the trellis
+     extern __shared__ __align__(16) unsigned char smem[];
+@@ -146,8 +233,8 @@
+     const int n0 = nb * NB;
+     const int kts = P.ks / 16;
+     half* sx = reinterpret_cast<half*>(smem);
+-    unsigned char* ring = smem + smem_sx_bytes(RX, g.ks_max);
+-    float* sy = reinterpret_cast<float*>(ring);                              // [RX][NB], once every stage is consumed
++    unsigned char* ring = smem + smem_sx_bytes(RX, kc);
++    float* sy = reinterpret_cast<float*>(smem);                              // [RX][NB], once every stage is consumed
+ 
+     if (threadIdx.x == 0)
+     {
+@@ -211,94 +298,141 @@
+     griddep_wait();                      // x comes from the previous kernel
+     griddep_launch();
+ 
+-    // 1. input slice: x[:, x_col + k0 : +ks] * suh, Hadamard per 128 block, fp16 into shared memory; rows >= m are zero
+-    const int kblocks = P.ks / 128;
+-    const int sxw = g.ks_max + SX_PAD;                                       // halves per shared input row
+-    const int ntask = m * kblocks;                                           // (row, 128 block) pairs
+-    constexpr int XB = 4;                                                    // tasks per warp with loads in flight
+-    for (int u0 = warp; u0 < ntask; u0 += XB * WARPS)
+-    {
+-        uint2 xv[XB], hv[XB];
+-        #pragma unroll
+-        for (int i = 0; i < XB; ++i)
+-        {
+-            const int u = u0 + i * WARPS;
+-            if (u >= ntask) break;
+-            const int r = u / kblocks;
+-            const int c = k0 + (u % kblocks) * 128 + lane * 4;
+-            xv[i] = *reinterpret_cast<const uint2*>(x + (size_t) r * x_stride + P.x_col + c);
+-            hv[i] = *reinterpret_cast<const uint2*>(P.suh + c);
+-        }
+-        #pragma unroll
+-        for (int i = 0; i < XB; ++i)
+-        {
+-            const int u = u0 + i * WARPS;
+-            if (u >= ntask) break;
+-            const int r = u / kblocks;
+-            const int bb = u % kblocks;
+-            const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv[i].x));
+-            const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv[i].y));
+-            const float2 h01 = __half22float2(*reinterpret_cast<const half2*>(&hv[i].x));
+-            const float2 h23 = __half22float2(*reinterpret_cast<const half2*>(&hv[i].y));
+-            float v[4] = {x01.x * h01.x, x01.y * h01.y, x23.x * h23.x, x23.y * h23.y};
+-            had128(v, lane);
+-            const half2 o01 = __floats2half2_rn(v[0] * RSQRT128, v[1] * RSQRT128);
+-            const half2 o23 = __floats2half2_rn(v[2] * RSQRT128, v[3] * RSQRT128);
+-            uint2 ov;
+-            ov.x = *reinterpret_cast<const uint32_t*>(&o01);
+-            ov.y = *reinterpret_cast<const uint32_t*>(&o23);
+-            *reinterpret_cast<uint2*>(sx + r * sxw + bb * 128 + lane * 4) = ov;
+-        }
+-    }
+-    for (int i = threadIdx.x; i < (RX - m) * P.ks; i += CONSUMER_THREADS)
+-        sx[(m + i / P.ks) * sxw + i % P.ks] = __float2half_rn(0.f);
++    const int sxw = kc + SX_PAD;                                             // halves per shared input row
++    const int w0 = P.ks < kc ? P.ks : kc;                                    // widest chunk of this slice
++    for (int i = threadIdx.x; i < (RX - m) * w0; i += CONSUMER_THREADS)      // rows >= m stay zero in every chunk
++        sx[(m + i / w0) * sxw + i % w0] = __float2half_rn(0.f);
++
++    // 1. input chunk [cb, cb + cw) of the slice: x[:, x_col + k0 + cb : +cw] * suh, Hadamard per 128 block, fp16 into
++    // shared memory (or a copy of mrow_xform's rows); rows >= m stay zero
++    auto stage = [&](int cb, int cw)
++    {
++        if constexpr (XH)
++        {
++            const int pieces = cw / 8;                                       // 16-byte pieces per row
++            const half* src = xh + P.xh_off + k0 + cb;
++            for (int i = threadIdx.x; i < m * pieces; i += CONSUMER_THREADS)
++            {
++                const int r = i / pieces, j = i % pieces;
++                cp_async16(smem_u32(sx + r * sxw + j * 8), src + (size_t) r * P.k + j * 8);
++            }
++            asm volatile("cp.async.wait_all;\n" ::: "memory");
++        }
++        else
++        {
++            const int kblocks = cw / 128;
++            const int ntask = m * kblocks;                                   // (row, 128 block) pairs
++            constexpr int XB = MROW_XB;                                      // tasks per warp with loads in flight
++            for (int u0 = warp; u0 < ntask; u0 += XB * WARPS)
++            {
++                uint2 xv[XB], hv[XB];
++                #pragma unroll
++                for (int i = 0; i < XB; ++i)
++                {
++                    const int u = u0 + i * WARPS;
++                    if (u >= ntask) break;
++                    const int r = u / kblocks;
++                    const int c = k0 + cb + (u % kblocks) * 128 + lane * 4;
++                    xv[i] = *reinterpret_cast<const uint2*>(x + (size_t) r * x_stride + P.x_col + c);
++                    hv[i] = *reinterpret_cast<const uint2*>(P.suh + c);
++                }
++                #pragma unroll
++                for (int i = 0; i < XB; ++i)
++                {
++                    const int u = u0 + i * WARPS;
++                    if (u >= ntask) break;
++                    const int r = u / kblocks;
++                    const int bb = u % kblocks;
++                    *reinterpret_cast<uint2*>(sx + r * sxw + bb * 128 + lane * 4) = xform4(xv[i], hv[i], lane);
++                }
++            }
++        }
++    };
++    stage(0, w0);                        // the first chunk before the decode state and accumulators are live
+     consumer_sync();
+ 
+-    // 2. this warp's 16 output columns over the k-slice: decode + mma, two k-rows per step
+     const int gq = lane / 4;
+     const int tq = lane % 4;
+     const LaneDq<K> cfg(lane);
+-    float c0[4] = {0.f, 0.f, 0.f, 0.f};
+-    float c1[4] = {0.f, 0.f, 0.f, 0.f};
+-    const uint32_t* xr0 = reinterpret_cast<const uint32_t*>(sx + gq * sxw);
+-    const uint32_t* xr1 = reinterpret_cast<const uint32_t*>(sx + (gq + 8) * sxw);
++    float c0[MT][4], c1[MT][4];
++    #pragma unroll
++    for (int t = 0; t < MT; ++t)
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) { c0[t][j] = 0.f; c1[t][j] = 0.f; }
++    const uint32_t* xr = reinterpret_cast<const uint32_t*>(sx + gq * sxw);  // row gq (RX = 8)
++    // ldmatrix row addresses: lanes 0-15 rows 0-15 at k 0, lanes 16-31 rows 0-15 at k 8 (a0..a3 of m16n8k16)
++    const uint32_t lds_a = smem_u32(sx + (lane % 16) * sxw + (lane / 16) * 8);
+     const unsigned char* wtile = ring + warp * TB;
++
+     #pragma unroll 1
+-    for (int kk = 0; kk < kts; kk += 2)
+-    {
+-        const int s0 = kk % PIPE, s1 = s0 + 1;
+-        const uint32_t par = (kk / PIPE) & 1;
+-        mbar_wait(&full[s0], par);
+-        mbar_wait(&full[s1], par);
+-        half2 f0[2], f1[2], e0[2], e1[2];
+-        decode_tile<K>(reinterpret_cast<const uint32_t*>(wtile + s0 * SB), cfg, f0, f1);
+-        decode_tile<K>(reinterpret_cast<const uint32_t*>(wtile + s1 * SB), cfg, e0, e1);
+-        uint32_t a[4], b[4];
+-        a[0] = xr0[kk * 8 + tq];     a[2] = xr0[kk * 8 + tq + 4];
+-        b[0] = xr0[kk * 8 + 8 + tq]; b[2] = xr0[kk * 8 + 8 + tq + 4];
+-        if constexpr (M16)
+-        {
+-            a[1] = xr1[kk * 8 + tq];     a[3] = xr1[kk * 8 + tq + 4];
+-            b[1] = xr1[kk * 8 + 8 + tq]; b[3] = xr1[kk * 8 + 8 + tq + 4];
+-        }
+-        else { a[1] = 0u; a[3] = 0u; b[1] = 0u; b[3] = 0u; }
+-        mma16816(c0, a, f0);
+-        mma16816(c1, a, f1);
+-        mma16816(c0, b, e0);
+-        mma16816(c1, b, e1);
+-        __syncwarp();                    // every lane has read both stages before they are handed back
+-        if (lane == 0) { mbar_arrive(&empty[s0]); mbar_arrive(&empty[s1]); }
++    for (int cb = 0; cb < P.ks; cb += kc)
++    {
++        const int cw = P.ks - cb < kc ? P.ks - cb : kc;
++        if constexpr (RX > 16)           // 1..16 rows always stage the whole slice at once (pick_kc)
++        {
++            if (cb)
++            {
++                consumer_sync();         // every warp is done with the previous chunk's rows
++                stage(cb, cw);
++                consumer_sync();
++            }
++        }
++
++        // 2. this warp's 16 output columns over the chunk: decode + mma, two k-rows per step; every decoded B fragment
++        // is applied to each m16 tile in turn
++        const int kt0 = cb / 16;
++        #pragma unroll 1
++        for (int kk = kt0; kk < kt0 + cw / 16; kk += 2)
++        {
++            const int s0 = kk % PIPE, s1 = s0 + 1;
++            const uint32_t par = (kk / PIPE) & 1;
++            mbar_wait(&full[s0], par);
++            mbar_wait(&full[s1], par);
++            half2 f0[2], f1[2], e0[2], e1[2];
++            decode_tile<K>(reinterpret_cast<const uint32_t*>(wtile + s0 * SB), cfg, f0, f1);
++            decode_tile<K>(reinterpret_cast<const uint32_t*>(wtile + s1 * SB), cfg, e0, e1);
++            const int kx = (kk - kt0) * 8;
++            #pragma unroll
++            for (int t = 0; t < MT; ++t)
++            {
++                uint32_t a[4], b[4];
++                if constexpr (!HALF)
++                {
++                    // the same fragments as four 32-bit loads each, one ldmatrix.x4 per k-tile
++                    const uint32_t la = lds_a + t * 16 * sxw * 2 + kx * 4;
++                    ldsm_x4(a, la);
++                    ldsm_x4(b, la + 32);
++                }
++                else
++                {
++                    a[0] = xr[kx + tq];     a[2] = xr[kx + tq + 4];
++                    b[0] = xr[kx + 8 + tq]; b[2] = xr[kx + 8 + tq + 4];
++                    a[1] = 0u; a[3] = 0u; b[1] = 0u; b[3] = 0u;
++                }
++                mma16816(c0[t], a, f0);
++                mma16816(c1[t], a, f1);
++                mma16816(c0[t], b, e0);
++                mma16816(c1[t], b, e1);
++            }
++            __syncwarp();                // every lane has read both stages before they are handed back
++            if (lane == 0) { mbar_arrive(&empty[s0]); mbar_arrive(&empty[s1]); }
++        }
+     }
+ 
+     // 3. output Hadamard + svh on the partial, then write (one slice) or keep for the k-split sum
+-    consumer_sync();                     // sy reuses the ring: every warp is past its last stage
++    consumer_sync();                     // sy reuses sx and the ring: every warp is past its last stage
+     const int col = warp * 16 + 2 * tq;
+-    sy[gq * NB + col] = c0[0];     sy[gq * NB + col + 1] = c0[1];
+-    sy[gq * NB + col + 8] = c1[0]; sy[gq * NB + col + 9] = c1[1];
+-    if constexpr (M16)
+-    {
+-        sy[(gq + 8) * NB + col] = c0[2];     sy[(gq + 8) * NB + col + 1] = c0[3];
+-        sy[(gq + 8) * NB + col + 8] = c1[2]; sy[(gq + 8) * NB + col + 9] = c1[3];
++    #pragma unroll
++    for (int t = 0; t < MT; ++t)
++    {
++        const int r0 = 16 * t + gq;
++        sy[r0 * NB + col] = c0[t][0];     sy[r0 * NB + col + 1] = c0[t][1];
++        sy[r0 * NB + col + 8] = c1[t][0]; sy[r0 * NB + col + 9] = c1[t][1];
++        if constexpr (!HALF)
++        {
++            sy[(r0 + 8) * NB + col] = c0[t][2];     sy[(r0 + 8) * NB + col + 1] = c0[t][3];
++            sy[(r0 + 8) * NB + col + 8] = c1[t][2]; sy[(r0 + 8) * NB + col + 9] = c1[t][3];
++        }
+     }
+     consumer_sync();
+ 
+@@ -355,11 +489,24 @@
+     if (threadIdx.x == 0) ctr[P.ctr_off + nb] = 0;
+ }
+ 
++// Scratch (k-split partials ws, counters ctr, mrow_xform's rows xh) is one set per stream id, not per group: launches
++// on one stream run in order (every launch reads and writes scratch only after griddep_wait, and the last block of an
++// output block zeroes its counter), so one set sized for the largest group serves them all. Groups that can be in
++// flight at once on different streams (vLLM's shared-expert aux stream) register different ids. Sets are allocated at
++// registration, never under graph capture; a set outgrown after a launch keeps its old tensors alive, so a captured
++// graph's addresses stay valid.
++struct Scratch
++{
++    at::Tensor ws, ctr, xh;
++    bool used = false;
++    std::vector<at::Tensor> retired;
++};
++
+ struct Handle
+ {
+     Group g;
+     int K;
+-    at::Tensor ws, ctr;
++    int64_t stream;                 // scratch set (see Scratch)
+     std::vector<at::Tensor> keep;   // keep the weights alive while registered
+ };
+ 
+@@ -367,6 +514,19 @@
+ {
+     static std::vector<Handle> r;
+     return r;
++}
++
++std::map<std::pair<int, int64_t>, Scratch>& scratch()
++{
++    static std::map<std::pair<int, int64_t>, Scratch> s;
++    return s;
++}
++
++void grow(Scratch& s, at::Tensor& t, long long n, const at::TensorOptions& o, bool zero)
++{
++    if (t.defined() && t.numel() >= n) return;
++    if (t.defined() && s.used) s.retired.push_back(t);
++    t = zero ? at::zeros({n}, o) : at::empty({n}, o);
+ }
+ 
+ int pick_ks(int k, int n_blocks, int want_items)
+@@ -383,35 +543,85 @@
+     return best;
+ }
+ 
+-template <int K, bool M16>
+-void launch(const Group& g, const __nv_bfloat16* xp, int xs, __nv_bfloat16* op, int os, int m, float* ws, int* ctr,
+-            cudaStream_t stream)
+-{
+-    const int smem = smem_bytes(K, M16 ? 16 : 8, g.ks_max);
++// the widest chunk of the k-slice (a multiple of 128, at most ks_max) whose RX rows fit next to the ring: in the opt-in
++// shared memory of one block (1..16 rows, which always take the whole slice: 16 x 2056 halves + a K = 6 ring is 78
++// KB), or in 1 / MROW_BPS of the SM's at 32 and more rows. Why: a 32-row block with the whole slice (wqa's 640) took
++// over half an SM, so 123-160 items ran as two serial waves with nothing overlapping a block's staging and epilogue
++// (wqa_wkv 19.6 us at 16 rows, 35.2 at 24 on the 5090)
++int pick_kc(int K, int rx, int ks_max)
++{
++    static int optin = -1, per_sm = -1;
++    if (optin < 0)
++    {
++        int dev = 0;
++        C10_CUDA_CHECK(cudaGetDevice(&dev));
++        C10_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
++        C10_CUDA_CHECK(cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
++        optin -= 1024;                    // the static barriers, s_last and the driver's per-block reserve
++    }
++    const int cap = rx >= 32 ? std::min(optin, per_sm / MROW_BPS - 1024) : optin;
++    int kc = ks_max;
++    while (kc > 128 && smem_bytes(K, rx, kc) > cap) kc -= 128;
++    TORCH_CHECK(smem_bytes(K, rx, kc) <= optin, "exl3_mrow: ", rx, " rows do not fit in shared memory");
++    return kc;
++}
++
++template <int K, int RX>
++void launch(const Group& g, const __nv_bfloat16* xp, int xs, half* xh, __nv_bfloat16* op, int os, int m, float* ws,
++            int* ctr, cudaStream_t stream)
++{
++    constexpr bool XH = RX >= MROW_XH_MIN;
++    const int kc = pick_kc(K, RX, g.ks_max);
++    const int smem = smem_bytes(K, RX, kc);
+     static int smem_set = 48 * 1024;      // dynamic shared memory past 48 KB needs the opt-in, once per size
+     if (smem > smem_set)
+     {
+-        C10_CUDA_CHECK(cudaFuncSetAttribute(mrow_kernel<K, M16>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
++        C10_CUDA_CHECK(cudaFuncSetAttribute(mrow_kernel<K, RX, XH>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+         smem_set = smem;
+     }
+-    launch_k(mrow_kernel<K, M16>, dim3(g.n_items), dim3(THREADS), smem, stream, xp, xs, op, os, m, ws, ctr, g);
+-}
++    if constexpr (XH)
++    {
++        int tasks = 0;
++        for (int i = 0; i < g.n_problems; ++i) tasks += m * (g.p[i].k / 128);
++        launch_k(mrow_xform, dim3((tasks + XF_WARPS - 1) / XF_WARPS), dim3(XF_WARPS * 32), 0, stream, xp, xs, m, xh, g);
++    }
++    launch_k(mrow_kernel<K, RX, XH>, dim3(g.n_items), dim3(THREADS), smem, stream, xp, xs, (const half*) xh, op, os, m,
++             kc, ws, ctr, g);
++}
++
++template <int K>
++void launch_rows(const Group& g, const __nv_bfloat16* xp, int xs, half* xh, __nv_bfloat16* op, int os, int m,
++                 float* ws, int* ctr, cudaStream_t stream)
++{
++    if (m <= 8) launch<K, 8>(g, xp, xs, xh, op, os, m, ws, ctr, stream);
++    else if (m <= 16) launch<K, 16>(g, xp, xs, xh, op, os, m, ws, ctr, stream);
++    else if (m <= 32) launch<K, 32>(g, xp, xs, xh, op, os, m, ws, ctr, stream);
++    else if (m <= 48) launch<K, 48>(g, xp, xs, xh, op, os, m, ws, ctr, stream);
++    else launch<K, 64>(g, xp, xs, xh, op, os, m, ws, ctr, stream);
++}
++
+ 
+ }  // namespace
+ 
+ int64_t mrow_register(std::vector<at::Tensor> trellis, std::vector<at::Tensor> suh, std::vector<at::Tensor> svh,
+-                      std::vector<int64_t> x_col, std::vector<int64_t> out_col, int64_t K, int64_t want_items)
++                      std::vector<int64_t> x_col, std::vector<int64_t> out_col, int64_t K, int64_t want_items,
++                      int64_t stream)
+ {
+     const int np = (int) trellis.size();
+     TORCH_CHECK(np >= 1 && np <= MAX_P, "exl3_mrow: 1..", MAX_P, " linears per group");
+     TORCH_CHECK(suh.size() == (size_t) np && svh.size() == (size_t) np && x_col.size() == (size_t) np &&
+                 out_col.size() == (size_t) np, "exl3_mrow: per-linear lists differ in length");
+     TORCH_CHECK(K >= 2 && K <= 6, "exl3_mrow: K ", K, " (2..6 supported)");
++    const c10::cuda::CUDAGuard guard(trellis[0].device());
++    cudaStreamCaptureStatus cap;
++    C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
++    TORCH_CHECK(cap == cudaStreamCaptureStatusNone, "exl3_mrow: register outside graph capture");
+     Handle h;
+     h.K = (int) K;
++    h.stream = stream;
+     h.g.n_problems = np;
+     const int per = (int) ((want_items + np - 1) / np);
+-    long long ws_floats = 0;
++    long long ws_floats = 0, xh_halves = 0;
+     int ctrs = 0, items = 0;
+     for (int i = 0; i < np; ++i)
+     {
+@@ -438,6 +648,8 @@
+         p.item_start = items;
+         items += p.n_blocks * p.n_slices;
+         p.ws_off = ws_floats;
++        p.xh_off = xh_halves;
++        xh_halves += (long long) MAX_M * k;
+         if (p.n_slices > 1) ws_floats += (long long) p.n_slices * MAX_M * n;
+         p.ctr_off = ctrs;
+         ctrs += p.n_blocks;
+@@ -447,8 +659,10 @@
+     h.g.ks_max = 0;
+     for (int i = 0; i < np; ++i) h.g.ks_max = std::max(h.g.ks_max, h.g.p[i].ks);
+     auto opts = trellis[0].options();
+-    h.ws = at::empty({std::max<long long>(ws_floats, 1)}, opts.dtype(at::kFloat));
+-    h.ctr = at::zeros({std::max(ctrs, 1)}, opts.dtype(at::kInt));
++    Scratch& s = scratch()[{trellis[0].get_device(), stream}];
++    grow(s, s.ws, std::max<long long>(ws_floats, 1), opts.dtype(at::kFloat), false);
++    grow(s, s.ctr, std::max(ctrs, 1), opts.dtype(at::kInt), true);
++    grow(s, s.xh, std::max<long long>(xh_halves, 8), opts.dtype(at::kHalf), false);
+     registry().push_back(h);
+     return (int64_t) registry().size() - 1;
+ }
+@@ -468,7 +682,7 @@
+     TORCH_CHECK((x.dim() == 2 || x.dim() == 3) && out.dim() == 2 && x.stride(-1) == 1 && out.stride(1) == 1,
+                 "exl3_mrow: x [m, *] or [m, problems, *] with unit last stride, out row-major [m, *]");
+     const int m = (int) x.size(0);
+-    TORCH_CHECK(m >= 1 && m <= MAX_M && out.size(0) == m, "exl3_mrow: 1..16 rows");
++    TORCH_CHECK(m >= 1 && m <= MAX_M && out.size(0) == m, "exl3_mrow: 1..", MAX_M, " rows");
+     TORCH_CHECK(x.stride(0) % 4 == 0 && out.stride(0) % 4 == 0, "exl3_mrow: row strides must be multiples of 4");
+     TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0 && reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+                 "exl3_mrow: x and out must be 8-byte aligned (4-element vector loads and stores)");
+@@ -496,24 +710,28 @@
+     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();   // c10, not ATen/cuda: the image lacks cusparse.h
+     auto xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+     auto op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+-    float* ws = h.ws.data_ptr<float>();
+-    int* ctr = h.ctr.data_ptr<int>();
++    Scratch& s = scratch().at({x.get_device(), h.stream});
++    s.used = true;
++    float* ws = s.ws.data_ptr<float>();
++    int* ctr = s.ctr.data_ptr<int>();
++    half* xh = reinterpret_cast<half*>(s.xh.data_ptr<at::Half>());
+     const int xs = (int) x.stride(0), os = (int) out.stride(0);
+-    const bool m16 = m > 8;
+     switch (h.K)
+     {
+-        case 2: m16 ? launch<2, true>(g, xp, xs, op, os, m, ws, ctr, stream) : launch<2, false>(g, xp, xs, op, os, m, ws, ctr, stream); break;
+-        case 3: m16 ? launch<3, true>(g, xp, xs, op, os, m, ws, ctr, stream) : launch<3, false>(g, xp, xs, op, os, m, ws, ctr, stream); break;
+-        case 4: m16 ? launch<4, true>(g, xp, xs, op, os, m, ws, ctr, stream) : launch<4, false>(g, xp, xs, op, os, m, ws, ctr, stream); break;
+-        case 5: m16 ? launch<5, true>(g, xp, xs, op, os, m, ws, ctr, stream) : launch<5, false>(g, xp, xs, op, os, m, ws, ctr, stream); break;
+-        case 6: m16 ? launch<6, true>(g, xp, xs, op, os, m, ws, ctr, stream) : launch<6, false>(g, xp, xs, op, os, m, ws, ctr, stream); break;
++        case 2: launch_rows<2>(g, xp, xs, xh, op, os, m, ws, ctr, stream); break;
++        case 3: launch_rows<3>(g, xp, xs, xh, op, os, m, ws, ctr, stream); break;
++        case 4: launch_rows<4>(g, xp, xs, xh, op, os, m, ws, ctr, stream); break;
++        case 5: launch_rows<5>(g, xp, xs, xh, op, os, m, ws, ctr, stream); break;
++        case 6: launch_rows<6>(g, xp, xs, xh, op, os, m, ws, ctr, stream); break;
+     }
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod)
+ {
+-    mod.def("register", &mrow_register, "register a group of EXL3 linears; returns a handle");
++    mod.def("register", &mrow_register, "register a group of EXL3 linears; returns a handle (stream: scratch set id)",
++            py::arg("trellis"), py::arg("suh"), py::arg("svh"), py::arg("x_col"), py::arg("out_col"), py::arg("K"),
++            py::arg("want_items"), py::arg("stream") = 0);
+     mod.def("info", &mrow_info, "[work items, k-slice per linear...]");
+     mod.def("run", &mrow_run, "run a registered group: x bf16 [m, *] (or [m, problems, *]) -> out bf16 [m, *]");
+ }
+--- a/vllm_exl3_moe/mrow.py
++++ b/vllm_exl3_moe/mrow.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""exl3_mrow: our decode-size EXL3 linear kernel (csrc/exl3_mrow.cu), 1..16 rows, K = 2..6, mul1 codebook.
++"""exl3_mrow: our decode-size EXL3 linear kernel (csrc/exl3_mrow.cu), 1..64 rows, K = 2..6, mul1 codebook.
+ 
+ A group = linears that run back to back on one input row block (wq_a + wkv, gate + up, the wo_a head groups), each with
+ its own column offset in the input and the output; one launch serves the whole group, bf16 in and out (no casts around
+@@ -25,9 +25,11 @@
+ 
+ 
+ class MrowGroup:
+-    """One registered group: linears given as (trellis, suh, svh, x_col, out_col), all with the same K."""
++    """One registered group: linears given as (trellis, suh, svh, x_col, out_col), all with the same K. Groups with the
++    same `stream` id share one scratch set (exl3_mrow.cu, Scratch): give groups that can be in flight at once on
++    different CUDA streams different ids."""
+ 
+-    def __init__(self, linears, K: int, want_items: int = 0):
++    def __init__(self, linears, K: int, want_items: int = 0, stream: int = 0):
+         if not want_items:
+             want_items = int(os.environ.get("EXL3_MROW_ITEMS", "0"))             # tuning override
+         if not want_items:   # 1.5 items per SM: fewer, longer items beat finer splits (tune_mrow.py sweep, Oct 9)
+@@ -35,7 +37,7 @@
+         tr, su, sv, xc, oc = zip(*linears)
+         self.trellis = list(tr)          # the bytes the kernel streams (kept alive here; l2pf.py prefetches them)
+         self.K = K
+-        self.handle = ext().register(list(tr), list(su), list(sv), list(xc), list(oc), K, want_items)
++        self.handle = ext().register(list(tr), list(su), list(sv), list(xc), list(oc), K, want_items, stream)
+         info = ext().info(self.handle)
+         self.items, self.ks = info[0], info[1:]
+ 
+--- a/vllm_exl3_moe/smoe.py
++++ b/vllm_exl3_moe/smoe.py
+@@ -23,7 +23,6 @@
+ _ext = None
+ _SCRATCH: dict[tuple, tuple[torch.Tensor, ...]] = {}
+ _FUSED: dict[tuple, dict[str, torch.Tensor]] = {}
+-MAX_SLOTS = 256                 # m * top_k per call (exl3_smoe.cu)
+ FUSED_MAX_ROWS = 8              # tokens a fused launch (exl3_smoe.cu R_MAXM)
+ 
+ 
+@@ -87,6 +86,7 @@
+ 
+         bits = [lp.bits[lp.inv_perm[p]] for p in range(E)]          # physical slot order
+         self.top_k = top_k
++        self.max_slots = ext().max_slots()
+         self.H, self.I = bank.hidden, bank.inter_local
+         self.tables = (tab([2 * o for o in bl.off_w1], torch.int64), tab([2 * o for o in bl.off_w3], torch.int64),
+                        tab([2 * o for o in bl.off_w2], torch.int64),
+@@ -110,7 +110,7 @@
+         self.has_shared = True
+ 
+     def rows_ok(self, m: int, shared: bool = False) -> bool:
+-        return 1 <= m and m * (self.top_k + int(shared)) <= MAX_SLOTS
++        return 1 <= m and m * (self.top_k + int(shared)) <= self.max_slots
+ 
+     def fused_ok(self, m: int, n: int) -> bool:
+         return 1 <= m <= FUSED_MAX_ROWS and n % 32 == 0 and n <= 384 and self.top_k <= 8
+--- a/vllm_exl3_moe/csrc/exl3_smoe.cu
++++ b/vllm_exl3_moe/csrc/exl3_smoe.cu
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: Apache-2.0
+-// exl3_smoe: the routed experts of one MoE layer at decode sizes (m tokens x top_k picks <= 256 slots), EXL3 mul1
++// exl3_smoe: the routed experts of one MoE layer at decode sizes (m tokens x top_k picks <= 384 slots), EXL3 mul1
+ // experts with K = 2..6 bits each, every K in one launch; deterministic, graph-safe (no host sync, static grids),
+ // three launches per layer:
+ //   1. rot:  per routed slot (token, pick) and projection: x * suh (gate | up) -> 128-wide Hadamard -> fp16, stored per
+@@ -56,7 +56,7 @@
+ constexpr int CT = WARPS * 32;              // consumer threads
+ constexpr int THREADS = CT + 32;            // + the producer warp
+ constexpr int RX = 8;                       // rows per run (the m16 fragment's upper half is zero registers)
+-constexpr int MAX_SLOTS = 256;
++constexpr int MAX_SLOTS = 384;
+ #ifndef SMOE_PIPE
+ #define SMOE_PIPE 8
+ #endif
+@@ -1496,6 +1496,7 @@
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod)
+ {
+     mod.def("register", &smoe_register, "register one layer's expert banks and tables; returns a handle");
++    mod.def("max_slots", []() { return (int64_t) MAX_SLOTS; }, "maximum routed slots per call");
+     mod.def("sizes", &smoe_sizes, "scratch element counts for H, I: hs, act, ys, rt, ctr");
+     mod.def("run", &smoe_run, "routed experts of one layer: x bf16 [m, H] -> out bf16 [m, H]");
+     mod.def("attach_shared", &smoe_attach_shared, "the layer's shared expert as physical slot E (run with shared=1)");
+--- a/vllm_exl3_moe/forward.py
++++ b/vllm_exl3_moe/forward.py
+@@ -85,7 +85,7 @@
+         return torch.zeros_like(x)
+     top_k = topk_ids.shape[-1]
+     coop_path = decode_kernel == "coop" and m <= coop.rows_max
+-    if smoe is not None and coop_path and x.dtype == torch.bfloat16 and smoe.rows_ok(m):
++    if smoe is not None and decode_kernel == "coop" and m <= 48 and x.dtype == torch.bfloat16 and smoe.rows_ok(m):
+         out = smoe(x, topk_ids, topk_weights, perm, act_limit, pad)
+         if _SMOE_CHECK and _SMOE_CHECKED[0] < _SMOE_CHECK and not torch.cuda.is_current_stream_capturing():
+             _SMOE_CHECKED[0] += 1
+--- a/vllm_exl3_moe/l2pf.py
++++ b/vllm_exl3_moe/l2pf.py
+@@ -31,7 +31,7 @@
+ logger = init_logger(__name__)
+ 
+ CHUNK = 8 << 10
+-MAX_ROWS = 16                      # decode sizes only (the dense modules' exl3_mrow range)
++MAX_ROWS = 64                      # decode sizes only (the dense modules' exl3_mrow range, dense.MROW_MAX_ROWS)
+ POINTS = {p for p in os.environ.get("EXL3_L2PF", "0").replace(" ", "").split(",") if p and p != "0"}
+ BUDGET = int(float(os.environ.get("EXL3_L2PF_MB") or 16) * (1 << 20))
+ RATE_GBPS = float(os.environ.get("EXL3_L2PF_RATE_GBPS") or 230)
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -71,6 +71,9 @@
+ _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
+ 
+ 
++_MARKOV_CACHE_MAX_REQS = int(os.environ.get("VLLM_DSPARK_MARKOV_CACHE_MAX_REQS") or 4)
++
++
+ class DSparkDeepseekV4Model(nn.Module):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+@@ -371,7 +374,8 @@
+     ) -> torch.Tensor:
+         """The Markov bias of the tokens ``token_ids`` (embedded as ``markov_embed``),
+         read from cached rows where the token has one."""
+-        if self._markov_cache is None:
++        # Above a few requests the cache buys nothing (8 users: steps/s flat) and the GEMM path keeps its bits.
++        if self._markov_cache is None or token_ids.shape[0] > _MARKOV_CACHE_MAX_REQS:
+             return self.markov_bias(markov_embed)
+         return self._markov_cache(token_ids, markov_embed)
+ 
+--- a/vllm/models/deepseek_v41/nvidia/ops/markov_cache.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/markov_cache.py
+@@ -7,7 +7,8 @@
+ whole replicated 129,280 x 256 projection (66 MB) at every draft position. Rows
+ for the most frequent tokens are computed once at load and read back instead
+ (258 KB a row). Cached and computed rows come from the same kernel, so a token's
+-bias has the same bits either way. TensorFold's V4.1 drafter caches its bias rows
++bias has the same bits either way. A call reads the projection once for all of its
++uncached rows, and not at all when every row is cached. TensorFold's V4.1 drafter caches its bias rows
+ the same way (github.com/bertholomus/TensorFold, branch deepseek-v41-tp2,
+ src/tensorfold/families/deepseek_v41/cuda/markov.py, Apache-2.0); this is our
+ implementation.
+@@ -41,6 +42,7 @@
+     emb_ptr,
+     w2_ptr,
+     out_ptr,
++    B,
+     V,
+     cache_stride,
+     w2_stride,
+@@ -49,28 +51,35 @@
+     R: tl.constexpr,
+     BLOCK_V: tl.constexpr,
+ ):
+-    b = tl.program_id(0)
+-    cols = tl.program_id(1) * BLOCK_V + tl.arange(0, BLOCK_V)
++    # One program a BLOCK_V column block for every row: cached rows are copied, and the projection tile is read
++    # once for all uncached rows (not once a row), only when some row misses.
++    cols = tl.program_id(0) * BLOCK_V + tl.arange(0, BLOCK_V)
+     mask = cols < V
+-    tok = tl.load(ids_ptr + b).to(tl.int64)
+-    slot = tl.load(slot_ptr + tok)
+-    if slot >= 0:
+-        row = tl.load(cache_ptr + slot.to(tl.int64) * cache_stride + cols, mask=mask)
+-        tl.store(out_ptr + b * out_stride + cols, row, mask=mask)
+-    else:
+-        r = tl.arange(0, R)
+-        e = tl.load(emb_ptr + b * emb_stride + r).to(tl.float32)
+-        w = tl.load(
+-            w2_ptr + cols[:, None].to(tl.int64) * w2_stride + r[None, :],
+-            mask=mask[:, None],
+-            other=0.0,
+-        )
+-        acc = tl.sum(w.to(tl.float32) * e[None, :], axis=1)
+-        tl.store(
+-            out_ptr + b * out_stride + cols,
+-            acc.to(out_ptr.dtype.element_ty),
+-            mask=mask,
+-        )
++    miss = 0
++    for b in range(0, B):
++        tok = tl.load(ids_ptr + b).to(tl.int64)
++        miss += (tl.load(slot_ptr + tok) < 0).to(tl.int32)
++    r = tl.arange(0, R)
++    # masked off (no memory traffic) when every row is cached
++    w = tl.load(
++        w2_ptr + cols[:, None].to(tl.int64) * w2_stride + r[None, :],
++        mask=mask[:, None] & (miss > 0),
++        other=0.0,
++    )
++    for b in range(0, B):
++        tok = tl.load(ids_ptr + b).to(tl.int64)
++        slot = tl.load(slot_ptr + tok)
++        if slot >= 0:
++            row = tl.load(cache_ptr + slot.to(tl.int64) * cache_stride + cols, mask=mask)
++            tl.store(out_ptr + b * out_stride + cols, row, mask=mask)
++        else:
++            e = tl.load(emb_ptr + b * emb_stride + r).to(tl.float32)
++            acc = tl.sum(w.to(tl.float32) * e[None, :], axis=1)
++            tl.store(
++                out_ptr + b * out_stride + cols,
++                acc.to(out_ptr.dtype.element_ty),
++                mask=mask,
++            )
+ 
+ 
+ def markov_bias_rows(
+@@ -87,7 +96,7 @@
+     assert w2.stride(1) == 1 and markov_embed.stride(1) == 1 and out.stride(1) == 1
+     if num_rows == 0:
+         return out
+-    grid = (num_rows, triton.cdiv(vocab, _BLOCK_V))
++    grid = (triton.cdiv(vocab, _BLOCK_V),)
+     _markov_bias_kernel[grid](
+         token_ids,
+         slot_of_token,
+@@ -95,6 +104,7 @@
+         markov_embed,
+         w2,
+         out,
++        num_rows,
+         vocab,
+         cache.stride(0),
+         w2.stride(0),
