@@ -17,7 +17,8 @@ consumers:
    the excluded files stay fail-closed through patch's own context matching.
    The regular build's vLLM series also carries six compatible sudoingX v2.1
    patches from `docker/patches/dsv41-exl3/vllm/` (0023, 0024, 0027, 0028,
-   0032, 0038); they touch none of the 26 manifest files, so `before.sha256`,
+   0032, 0038; 0038 is context-rebased onto this subset with its payload
+   unchanged); they touch none of the 26 manifest files, so `before.sha256`,
    `after.sha256`, and `manifest-exclusions.txt` are unchanged and the six
    patch groups still apply (see
    `docs/research/deepseek-v4.1-more-patches.md`). The runtime fallback on

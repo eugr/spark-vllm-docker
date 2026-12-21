@@ -1,19 +1,21 @@
-Ours (dsv41 recipe), Apache-2.0, against vLLM main 6e517b15 + patches 0001-0021 + 0023-0037 (touches
-spec_decode/depth_policy.py only). VLLM_DSPARK_DEPTH_FUSED=1 (default 0): patch 0010's conf rule and its write into
-the requests' depth slots run as one Triton launch (_choose_depth_kernel: clamp, the survival product and the expected
-tokens per ms by depth, the first maximum, stored at each request's slot) instead of ~13 small eager launches (clamp,
-two scans, cat, divide, argmax, casts, index_copy_), and dead_rows as one launch (3 before). The next round's input
-prep runs these eagerly, ~4 us apart on GB10 (Oct 21 prose trace: 109 eager launches between the last Markov step
-and the next embedding). Same rule in fp32 with IEEE division; the running product and sum may associate differently
-from torch's scans in the last bit, so a near-tie can pick the other depth, and the depth never changes which tokens
-come out (rows past it are only not verified).
+Ours (dsv41 recipe), Apache-2.0, against vLLM main 6e517b15 + patches 0001-0021 + 0023, 0024, 0027,
+0028, 0032 (rebased from the v2.1 patch's 0036-based context: hunk context and offsets only, payload
+unchanged; touches spec_decode/depth_policy.py only). VLLM_DSPARK_DEPTH_FUSED=1 (default 0): patch 0010's
+conf rule and its write into the requests' depth slots run as one Triton launch (_choose_depth_kernel:
+clamp, the survival product and the expected tokens per ms by depth, the first maximum, stored at each
+request's slot) instead of ~13 small eager launches (clamp, two scans, cat, divide, argmax, casts,
+index_copy_), and dead_rows as one launch (3 before). The next round's input prep runs these eagerly,
+~4 us apart on GB10 (Oct 21 prose trace: 109 eager launches between the last Markov step and the next
+embedding). Same rule in fp32 with IEEE division; the running product and sum may associate differently
+from torch's scans in the last bit, so a near-tie can pick the other depth, and the depth never changes
+which tokens come out (rows past it are only not verified).
 Test: patches/tests/test_dspark_depth_fused.py (serve image).
 
 diff --git a/vllm/v1/worker/gpu/spec_decode/depth_policy.py b/vllm/v1/worker/gpu/spec_decode/depth_policy.py
-index 7ce1613..1fd5d6b 100644
+index 2e9950f..299d64c 100644
 --- a/vllm/v1/worker/gpu/spec_decode/depth_policy.py
 +++ b/vllm/v1/worker/gpu/spec_decode/depth_policy.py
-@@ -59,6 +59,7 @@ import numpy as np
+@@ -55,6 +55,7 @@ import numpy as np
  import torch
  
  from vllm.logger import init_logger
@@ -21,7 +23,7 @@ index 7ce1613..1fd5d6b 100644
  
  logger = init_logger(__name__)
  
-@@ -142,6 +143,43 @@ def _is_rank0() -> bool:
+@@ -133,6 +134,43 @@ def _is_rank0() -> bool:
      return not dist.is_initialized() or dist.get_rank() == 0
  
  
@@ -65,8 +67,8 @@ index 7ce1613..1fd5d6b 100644
  def choose_depth(confidence_probs: torch.Tensor, cost_ms: torch.Tensor) -> torch.Tensor:
      """[n, k] per-position acceptance probabilities -> [n] int32 depths in 0..k."""
      conf = confidence_probs.float().clamp(0.0, 1.0)
-@@ -368,6 +406,18 @@ class DSparkDepthPolicy:
-                     )
+@@ -307,6 +345,18 @@ class DSparkDepthPolicy:
+             conf = confidence_probs[:num_reqs]
              if self.inv_temp is not None:
                  conf = calibrate(conf, self.inv_temp, self.bias)
 +            if (
@@ -84,7 +86,7 @@ index 7ce1613..1fd5d6b 100644
              depth = choose_depth(conf, self.cost_ms)
          self.depth.index_copy_(0, idx_mapping[:num_reqs].long(), depth)
  
-@@ -375,6 +425,20 @@ class DSparkDepthPolicy:
+@@ -314,6 +364,20 @@ class DSparkDepthPolicy:
          self, expanded_idx_mapping: torch.Tensor, expanded_local_pos: torch.Tensor
      ) -> torch.Tensor:
          """Logits rows past their request's depth: local position p holds draft p."""

@@ -770,8 +770,11 @@ pattern.
   matches the pin: the 20 v1.1 patches (0001-0008, 0010-0021; upstream
   numbering skips the withdrawn 0009), vendored unmodified from
   `sudoingX/dgx-spark-deepseek-v41@cc59c360` (Apache-2.0), plus six
-  compatible v2.1 patches (0023, 0024, 0027, 0028, 0032, 0038), vendored
-  unmodified from `sudoingX/dgx-spark-deepseek-v41@a66a7f29` (Apache-2.0).
+  compatible v2.1 patches (0023, 0024, 0027, 0028, 0032, 0038) from
+  `sudoingX/dgx-spark-deepseek-v41@a66a7f29` (Apache-2.0); five are
+  byte-identical to upstream and 0038 is context-rebased onto this subset
+  (upstream's hunk context assumed unvendored patch 0036; payload unchanged),
+  so all 26 apply with plain `git apply` without three-way base blobs.
   The six v2.1 patches require neither the v2.1 plugin nor any change to the
   drinkme manifests; 0024 is on by default, and the recipe enables 0028,
   0032, and 0038, while 0027 stays off under the recipe's probabilistic

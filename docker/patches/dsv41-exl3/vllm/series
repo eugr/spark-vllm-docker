@@ -13,17 +13,19 @@
 # not a patch. Order below is the application order (also the Sybil image
 # build order).
 #
-# 0023, 0024, 0027, 0028, 0032, 0038: vendored unmodified from the same
-# upstream project's v2.1 release @
-# a66a7f291097df7f44828911c67dd4d8d3c4c5ae (Apache-2.0). These are the
-# v2.1 patches that require neither the v2.1 plugin's new kernels nor changes
-# to any of the 26 files in the drinkme 1214 layer's before/after.sha256
-# manifests, so the drinkme patch groups still apply with GNU patch
-# --forward --fuzz=0 and the manifest verification is unchanged. See
-# docs/research/deepseek-v4.1-more-patches.md for the proof and compatibility
-# matrix; upstream v2.1 patches 0025, 0026, 0029-0031, 0033-0037 and 0039 are
-# not vendored because they need the v2.1 plugin, conflict with the drinkme
-# layer, or are superseded by it.
+# 0023, 0024, 0027, 0028, 0032, 0038: from the same upstream project's v2.1
+# release @ a66a7f291097df7f44828911c67dd4d8d3c4c5ae (Apache-2.0). 0023, 0024,
+# 0027, 0028, and 0032 are byte-identical; 0038 is context-rebased onto this
+# subset (upstream's hunk context assumes unvendored patch 0036; payload
+# unchanged), so the series applies with plain git apply even in the builder's
+# cached tree without 3-way base blobs. These are the v2.1 patches that require
+# neither the v2.1 plugin's new kernels nor changes to any of the 26 files in
+# the drinkme 1214 layer's before/after.sha256 manifests, so the drinkme patch
+# groups still apply with GNU patch --forward --fuzz=0 and the manifest
+# verification is unchanged. See docs/research/deepseek-v4.1-more-patches.md for
+# the proof and compatibility matrix; upstream v2.1 patches 0025, 0026,
+# 0029-0031, 0033-0037 and 0039 are not vendored because they need the v2.1
+# plugin, conflict with the drinkme layer, or are superseded by it.
 0001-gb10-swa-indexer-geometry-pr56509.patch
 0002-engram-disk-offload.patch
 0003-dsv41-compressor-ring-null-block-pr58560.patch

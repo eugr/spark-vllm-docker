@@ -85,7 +85,7 @@ one session.
 | 0035 dspark-conf-head-file | Reads per-position confidences from a fitted `.npz` head (`VLLM_DSPARK_CONF_HEAD`). | Test `test_dspark_conf_head.py`; superseded in v2.1's image by 0036 (`conf+feat`). | No | Conflicts with 0034's context in `speculator.py` (not applied). | Skipped: only useful with 0034/0036; off by default. |
 | 0036 dspark-conf-feat-head | `conf+feat` depth policy: confidence logit + draft margin/top-1 through a fitted model (`VLLM_DSPARK_CONF_FEAT_HEAD=<npz>`). | In v2.1 recipe; **+1.1% code / +1.8% prose** request-by-request vs the confidence head alone (11,357 fixed rounds); tests `test_dspark_conf_feat_head.py`, `test_dspark_conf_features.py`, `test_dspark_conf_head.py`. | No | **Conflicts** with drinkme `05` on `dspark.py` and `markov_cache.py` (manifest files); depends on 0031/0034/0035. Avifenesh's pack does ship `dspark_conf_feat_head.npz` (416 B), so a future rebase could be worthwhile — but it would not be verbatim-proven on this hybrid stack. | Skipped for now; documented as the main follow-up candidate. |
 | 0037 swa-decode-builds-batched | Batches every SWA metadata build of a decode step into one launch (`VLLM_DSV41_SWA_BATCH=1`). Bit-exact. | In v2.1 recipe; ~0.2 ms/round; test `test_dsv41_swa_batch.py`. | No | **Conflicts** with drinkme `03-memory.patch`, which already adds sibling SWA builder batching in `sparse_swa.py` and `attn_utils.py`; manifest files. | Skipped: overlapping implementation in the drinkme layer. |
-| 0038 dspark-depth-rule-fused | Runs patch 0010's conf depth rule + depth slot write as one Triton launch (`VLLM_DSPARK_DEPTH_FUSED=1`) and dead-row mask in one launch. | In v2.1 recipe; ~13 eager launches -> 1 between rounds; test `test_dspark_depth_fused.py`; only depth can move at a near-tie, tokens never change. | No | Applies cleanly after 0023 (uses its `inv_temp` attribute); touches only `depth_policy.py`; no manifest file. | **Vendored and enabled** in the recipe. |
+| 0038 dspark-depth-rule-fused | Runs patch 0010's conf depth rule + depth slot write as one Triton launch (`VLLM_DSPARK_DEPTH_FUSED=1`) and dead-row mask in one launch. | In v2.1 recipe; ~13 eager launches -> 1 between rounds; test `test_dspark_depth_fused.py`; only depth can move at a near-tie, tokens never change. | No | Context-rebased for this subset after 0023: upstream's hunk context assumed unvendored patch 0036's `conf+feat` branch; payload is unchanged. Touches only `depth_policy.py`; no manifest file. | **Vendored and enabled** in the recipe. |
 | 0039 1214-client-text-plain | Tokenizes client text (user/tool/tool schema text, reasoning, arguments) so a control-token string stays plain text instead of becoming a turn boundary; forces renderer tokenize=True. | v2.1 image v6: test `test_dsv41_client_text_plain.py` **20 passed** over 12 edge cases + 2,174 real prompts. | No | **Conflicts** with drinkme `02-chat-1214.patch` in `vllm/tokenizers/deepseek_v41.py` (manifest file); that layer already routes chat tokenization through the pinned reference encoder's `tokenize_prompt` (`_Prompt` special spans). | Skipped: overlapping tokenizer fix already in the drinkme layer; rebase would touch a manifest file. |
 
 ## 3. Compatibility validation performed here
@@ -103,7 +103,13 @@ no Spark launch):
      (reasons in the table above).
 3. **Vendored subset ordering.** The final 26-patch series
    (0001-0021 + 0023, 0024, 0027, 0028, 0032, 0038) applies cleanly in order
-   on `6e517b15`.
+   on `6e517b15` with plain `git apply --index --binary` (no three-way
+   fallback). A direct-apply check caught that upstream 0038's hunk context
+   assumed unvendored patch 0036's `conf+feat` branch; 0038 was
+   context-rebased onto this subset (payload unchanged; the resulting tree is
+   identical to the three-way result), and all 26 patches then applied
+   directly. This matters because the Docker builder's cached vLLM tree may
+   lack the three-way base blobs (`repository lacks the necessary blob`).
 4. **End-to-end runner simulation.** The patched vLLM tree plus plugin
    `cc59c360` was staged as a site tree:
    - the drinkme `before.sha256` check (minus the three existing
@@ -163,14 +169,17 @@ no Spark launch):
 
 ## 4. Repository changes made
 
-- **Vendored unmodified** into `docker/patches/dsv41-exl3/vllm/` (from v2.1
+- **Vendored** into `docker/patches/dsv41-exl3/vllm/` (from v2.1
   @ `a66a7f291097df7f44828911c67dd4d8d3c4c5ae`, Apache-2.0):
   `0023-dsv41-dspark-conf-calibration.patch`,
   `0024-dsv41-rope-table-cap.patch`,
   `0027-greedy-verify-local-argmax.patch`,
   `0028-dsv41-engram-wkv-rowpar.patch`,
   `0032-sm12x-mxfp8-bmm-group-streams.patch`,
-  `0038-dspark-depth-rule-fused.patch`.
+  `0038-dspark-depth-rule-fused.patch`. Five are byte-identical to upstream;
+  0038's diff context and hunk offsets were rebased onto this subset (upstream
+  context assumed patch 0036; payload unchanged) so the builder's plain
+  `git apply` path does not need three-way base blobs.
 - **Series** updated to apply them after 0021 in upstream numbering order
   (0023 before 0038). `tests/test_regular_patch_series.py` expects the
   26-name series.

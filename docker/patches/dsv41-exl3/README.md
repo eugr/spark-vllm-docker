@@ -31,11 +31,13 @@ keep the recipe's ref and both `ARG` defaults in sync.
     withdrawn 0009), vendored unmodified from
     `sudoingX/dgx-spark-deepseek-v41` @
     `cc59c3609e8e671418f39eb92aa16b0e4f770b77` (Apache-2.0);
-  - six v2.1 patches (0023, 0024, 0027, 0028, 0032, 0038), vendored
-    unmodified from the same project at v2.1
-    `a66a7f291097df7f44828911c67dd4d8d3c4c5ae` (Apache-2.0), selected
-    because they require neither the v2.1 plugin nor any change to the
-    drinkme manifests. 0024 is on by default, and the recipe sets the flags
+  - six v2.1 patches (0023, 0024, 0027, 0028, 0032, 0038) from the same
+    project at v2.1 `a66a7f291097df7f44828911c67dd4d8d3c4c5ae` (Apache-2.0),
+    selected because they require neither the v2.1 plugin nor any change to the
+    drinkme manifests. Five are byte-identical to upstream; 0038 is
+    context-rebased onto this subset (upstream's hunk context assumes
+    unvendored patch 0036; payload unchanged) so plain `git apply` works without
+    three-way base blobs. 0024 is on by default, and the recipe sets the flags
     for 0028/0032/0038; 0027's flag stays off under the recipe's
     probabilistic DSpark drafting. The other eleven v2.1 patches are not
     vendored (v2.1 plugin dependency, conflict with the drinkme layer, or
