@@ -1,0 +1,73 @@
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -39,6 +39,10 @@
+ LATEST_REMINDER_SP_TOKEN = "<｜latest_reminder｜>"
+ 
+ IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
++# Literal stand-in substituted for the placeholder when it appears as plain text
++# (pasted logs, transcripts, quotes). Real images always arrive as image content
++# blocks, which this never touches.
++IMAGE_SANITIZE_REPLACEMENT = "[image]"
+ IMAGE_TAG_PATTERN = re.compile(r"<image>(.*?)</image>", re.DOTALL)
+ 
+ # Task special tokens for internal classification tasks
+@@ -478,9 +482,11 @@
+         elif block.get("type") == "text":
+             text = block.get("text") or ""
+             if IMAGE_PLACEHOLDER in text:
+-                raise ValueError(
+-                    f"Text block contains image placeholder '{IMAGE_PLACEHOLDER}': "
+-                    f"'{text[:100]}'. Images should be separate content blocks."
++                # See comment in _validate_no_image_sp_tokens: tool results with
++                # list content hit this path.
++                block = copy.copy(block)
++                block["text"] = text.replace(
++                    IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT
+                 )
+             new_blocks.append(block)
+         else:
+@@ -489,17 +495,19 @@
+ 
+ 
+ def _validate_no_image_sp_tokens(msg: Dict[str, Any]) -> None:
+-    """Reject user-supplied image placeholder tokens in textual fields."""
++    """Sanitize user-supplied image placeholder tokens in textual fields."""
+     content = msg.get("content")
+     if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
+-        raise ValueError(
+-            f"Message content contains image special token '{IMAGE_PLACEHOLDER}'. "
+-            "Images should be provided as image content blocks."
++        # Placeholder as plain text (pasted logs/transcripts) is data, not an
++        # image reference: replace it instead of rejecting the whole request.
++        msg["content"] = content.replace(
++            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT
+         )
+     reasoning_content = msg.get("reasoning_content")
+     if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
+-        raise ValueError(
+-            f"reasoning_content contains image special token '{IMAGE_PLACEHOLDER}'"
++        # See comment above.
++        msg["reasoning_content"] = reasoning_content.replace(
++            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT
+         )
+ 
+ 
+@@ -957,12 +965,15 @@
+     Text-only calls return the prompt string. When return_multi_modal_data is
+     true, the result is ``(prompt, media_data)``.
+     """
+-    # Validate before merging can discard message-level textual fields.
+-    for msg in (context or []) + messages:
++    # Sanitize before merging can discard message-level textual fields,
++    # without mutating caller-owned message dicts.
++    context = [copy.copy(msg) for msg in (context or [])]
++    messages = [copy.copy(msg) for msg in messages]
++    for msg in context + messages:
+         _validate_no_image_sp_tokens(msg)
+ 
+     # Collect images only after tool results are in their final prompt order.
+-    context = merge_tool_messages(context or [])
++    context = merge_tool_messages(context)
+     messages = merge_tool_messages(messages)
+     messages = sort_tool_results_by_call_order(context + messages)[len(context):]
+     processed_context, _ = process_image_messages(context) if context else ([], [])

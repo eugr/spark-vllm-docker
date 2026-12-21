@@ -67,6 +67,7 @@ if ! echo 'bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f  /mo
     exit 1
 fi
 cp /model/encoding/encoding.py "$SITE_PACKAGES/vllm/tokenizers/deepseek_v41_encoding.py"
+patch --quiet --batch --forward --fuzz=0 -p1 -d "$SITE_PACKAGES" < "$MOD_DIR/encoder/sanitize-image-placeholder.patch"
 
 # 7. FlashInfer sparse-MLA decode table for sm_121 (FLASHINFER_AUTOTUNE_DIR).
 mkdir -p /opt/fi_dec16

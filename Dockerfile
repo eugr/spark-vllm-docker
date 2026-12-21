@@ -994,6 +994,7 @@ RUN --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
        /opt/dsv41-1214/kernels-src/spark_signs /opt/dsv41-1214-spark/kernels/; \
     cd /opt/dsv41-1214/encoder && sha256sum --quiet -c encoder.sha256; \
     cp /opt/dsv41-1214/encoder/encoding.py "$SITE/vllm/tokenizers/deepseek_v41_encoding.py"; \
+    patch --quiet --batch --forward --fuzz=0 -p1 -d "$SITE" < /opt/dsv41-1214/encoder/sanitize-image-placeholder.patch; \
     cd /; \
     rm -f /tmp/manifest-exclusions.patterns /tmp/before.filtered.sha256 /tmp/after.filtered.sha256; \
     \

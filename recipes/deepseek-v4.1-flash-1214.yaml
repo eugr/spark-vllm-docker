@@ -61,6 +61,11 @@ description: vLLM serving the DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw checkpoint o
 
 container: vllm-node-dsv41-exl3
 
+# Applies the jundot/omlx#3591 encoder sanitize patch at launch on existing
+# images without a rebuild; skips cleanly if already baked in by the Dockerfile.
+mods:
+  - mods/fix-dsv41-image-placeholder
+
 build_args:
   - --vllm-ref
   - 6e517b15c1833cf72a7f557ee32524d98682e617

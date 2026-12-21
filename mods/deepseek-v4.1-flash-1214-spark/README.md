@@ -62,10 +62,16 @@ Applied in order (at image build or container start):
    `spark_sign_views.py`) into site-packages and their CUDA/C++ sources under
    `/opt/dsv41-1214-spark/kernels/` (`SPARK_PFX_SOURCE`/`SPARK_SIGN_SOURCE_DIR`
    point there; the lane image sets both).
-6. Installs the pinned 1214 prompt encoder. Runtime flow: copies
-   `/model/encoding/encoding.py` (sha256-checked) into the vLLM package.
-   Build flow: installs the vendored `encoder/encoding.py` (same sha256,
-   verified at build time).
+6. Installs the pinned 1214 prompt encoder and applies
+   `encoder/sanitize-image-placeholder.patch` (adapted from `jundot/omlx`
+   PR #4011 / issue #3591) so literal `<｜deepseek_image｜>` text in message
+   content, `reasoning_content`, or list-content text blocks is replaced with
+   `[image]` instead of raising a `400` error, while real image content blocks
+   keep their special span and `encode_messages` avoids mutating caller-owned
+   message dicts. `encoding.py` and `encoder.sha256` remain verbatim. Runtime
+   flow: copies `/model/encoding/encoding.py` (sha256-checked) into the vLLM
+   package and patches it. Build flow: installs the vendored
+   `encoder/encoding.py` (same sha256, verified at build time) and patches it.
 7. Installs the sm_121 FlashInfer sparse-MLA decode table at
    `/opt/fi_dec16/sparse_mla_sm120_cpb.json` (`FLASHINFER_AUTOTUNE_DIR`).
 8. Compiles the JIT extensions (plugin kernels, Engram disk reader, Spark
