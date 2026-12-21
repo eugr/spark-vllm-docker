@@ -342,6 +342,23 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-21
+
+Regular and B12X runner builds now refresh system packages on each build,
+including when reusing cached wheels. They retain the locally compiled NCCL
+packages and the CUDA image's cuBLAS holds. Runtime packaging tools come
+from PyPI, with setuptools 84.1.0 or newer. Ray supports Python workers in
+this image and omits the Java worker archive.
+
+While OpenCV bundles FFmpeg 9.0.2, the runner builds private shared libraries
+from the [FFmpeg 9.1 source release](https://ffmpeg.org/download.html).
+Both OpenCV and PyNvVideoCodec run without `libavfilter`. Version-based
+scanners may still report vulnerabilities in those absent filters.
+
+The image retains `uv` and `uvx`. [uv 0.14.0](https://github.com/astral-sh/uv/blob/0.14.0/Cargo.lock)
+still includes the Rust `rsa` 0.9.10 dependency flagged by
+[GHSA-c38w-74pg-36hr](https://github.com/advisories/GHSA-c38w-74pg-36hr).
+
 ### 2026-12-18
 
 Regular and B12X builds now use CUTLASS DSL 4.8.0, matching vLLM and

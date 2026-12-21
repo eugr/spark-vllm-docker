@@ -1825,6 +1825,11 @@ test_build_dependency_updates() {
     pass "FlashInfer wheels build with the selected settings"
 }
 
+test_runner_packages() {
+    python3 "$PROJECT_DIR/tests/test_runner_packages.py" || fail "runner package update tests failed"
+    pass "Runner refreshes system packages and updates compatible OpenCV libraries"
+}
+
 test_cudnn_frontend_compat() {
     if ! python3 "$PROJECT_DIR/tests/test_cudnn_frontend_compat.py"; then
         fail "cuDNN frontend compatibility tests failed"
@@ -2139,6 +2144,7 @@ test_dockerfile_pins_cutlass_dsl_everywhere
 test_dockerfile_uses_profiled_named_wheel_contexts
 test_dockerfile_omits_standalone_b12x
 test_build_dependency_updates
+test_runner_packages
 test_cudnn_frontend_compat
 test_copied_vllm_git_index_is_refreshed_before_patch_apply
 test_dockerfile_applies_flashinfer_prs_without_merging_branch_history

@@ -676,6 +676,8 @@ RUN python3 /tmp/vllm-patches/patch_vllm_cudnn_frontend.py vllm .
 
 # Prepare build requirements. Upstream moved the Torch helper under tools/;
 # keep supporting older refs and forks with the root-level helper.
+# Lift the stale setuptools cap only in runtime wheel metadata. Keep the
+# upstream build toolchain in requirements/build/cuda.txt unchanged.
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     python3 /tmp/vllm-patches/pin_cutlass_dsl.py \
         "$CUTLASS_DSL_VERSION" --expected-count 1 requirements/cuda.txt && \
@@ -688,6 +690,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         exit 1; \
     fi && \
     sed -i "/flashinfer/d" requirements/cuda.txt && \
+    sed -Ei "s/^setuptools>=(77\.0\.3|78\.1\.1),<81\.0\.0; python_version > '3\.11'.*$/setuptools>=84.1.0; python_version > '3.11'/" requirements/common.txt && \
     sed -i '/^triton\b/d' requirements/test/cuda.txt && \
     sed -i '/^fastsafetensors\b/d' requirements/test/cuda.txt && \
     uv pip install -r requirements/build/cuda.txt "setuptools-rust>=1.9.0"
@@ -740,6 +743,24 @@ RUN \
 FROM scratch AS vllm-export
 COPY --from=vllm-builder /workspace/wheels /
 
+# OpenCV 5.1.0.95 still bundles FFmpeg 9.0.2. Build the same shared-library
+# ABI with private SONAMEs so it can coexist with PyNvVideoCodec's FFmpeg.
+FROM ${CUDA_IMAGE} AS opencv-ffmpeg
+ARG BUILD_JOBS
+WORKDIR /tmp/ffmpeg
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential curl ca-certificates pkg-config xz-utils libvpx-dev libdav1d-dev libssl-dev zlib1g-dev && \
+    curl -fsSL --retry 3 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o ffmpeg.tar.xz && \
+    echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg.tar.xz' | sha256sum -c - && \
+    tar -xf ffmpeg.tar.xz --strip-components=1 && \
+    ./configure --prefix=/opt/opencv-ffmpeg --build-suffix=-opencv --enable-rpath \
+        --enable-shared --disable-static --enable-pic --disable-doc --disable-programs \
+        --disable-avfilter --disable-avdevice --disable-debug --disable-autodetect \
+        --enable-zlib --enable-openssl --enable-libvpx --enable-libdav1d && \
+    make -j "${BUILD_JOBS}" && make install-libs && \
+    cp COPYING.LGPLv2.1 /opt/opencv-ffmpeg/
+
 # =========================================================
 # STAGE 6: Runner (Installs wheels from selected named contexts)
 # =========================================================
@@ -776,15 +797,16 @@ ENV UV_LINK_MODE=copy
 # Install runtime dependencies
 # DeepJIT dynamically loads libdw.so.1 for source locations in C++ stack traces.
 RUN --mount=type=bind,from=base,source=/workspace/vllm/nccl/build/pkg/deb,target=/workspace/nccl-pkg \
-    apt update && \
-    apt install -y --no-install-recommends \
-    python3 python3-pip python3-dev vim curl git wget \
+    --mount=type=bind,from=base,source=/usr/local/bin/uv,target=/tmp/uv \
+    apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    apt-get install -y --no-install-recommends \
+    python3 python3-dev vim curl git wget \
     libcudnn9-cuda-13 \
     libibverbs1 libibverbs-dev rdma-core \
-    libxcb1 earlyoom liburing-dev pkg-config libdw1t64 \
+    libxcb1 earlyoom liburing-dev pkg-config libdw1t64 libvpx9 libdav1d7 \
     && cd /workspace/nccl-pkg && apt install -y --no-install-recommends --allow-downgrades --allow-change-held-packages ./*.deb \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install uv
+    && /tmp/uv pip install uv 'pip>=26.3.1' 'wheel>=0.48.0' 'setuptools>=84.1.0'
 
 # Set final working directory
 WORKDIR $VLLM_BASE_DIR
@@ -822,6 +844,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 # when installing prebuilt wheels that declare an older version.
 RUN --mount=type=bind,from=flashinfer_wheels,target=/workspace/flashinfer-wheels \
     --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
+    --mount=type=bind,from=opencv-ffmpeg,source=/opt/opencv-ffmpeg,target=/tmp/opencv-ffmpeg \
+    --mount=type=bind,source=docker/update_opencv_ffmpeg.py,target=/tmp/update_opencv_ffmpeg.py \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \
     PINNED_TORCHVISION=$(python3 -c "import importlib.metadata as m; print(m.version('torchvision'))") && \
@@ -830,12 +854,14 @@ RUN --mount=type=bind,from=flashinfer_wheels,target=/workspace/flashinfer-wheels
     echo "torchvision==${PINNED_TORCHVISION}" >> /tmp/wheel-override.txt && \
     if [ -n "$PINNED_TORCHAUDIO" ]; then echo "torchaudio==${PINNED_TORCHAUDIO}" >> /tmp/wheel-override.txt; fi && \
     echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/wheel-override.txt && \
+    echo "setuptools>=84.1.0" >> /tmp/wheel-override.txt && \
     echo "fastapi[standard]>=0.115.0,<0.137.0" >> /tmp/wheel-override.txt && \
     if [ "$PRE_TRANSFORMERS" = "1" ]; then \
         echo "transformers>=5.0.0" >> /tmp/wheel-override.txt; \
     fi && \
     uv pip install /workspace/flashinfer-wheels/*.whl /workspace/vllm-wheels/*.whl \
-        --override /tmp/wheel-override.txt
+        'opencv-python-headless>=5.1.0.95' --override /tmp/wheel-override.txt && \
+    python3 /tmp/update_opencv_ffmpeg.py
 
 # Older source refs and downloaded wheel sets may not include this example.
 RUN --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
@@ -864,6 +890,7 @@ ENV INSTANTTENSOR_IO_DEPTH=16
 # Final extra deps
 # Pin torch and CUTLASS DSL via --override so transitive dependencies cannot
 # trigger an upgrade/downgrade or swap CUDA-built torch for PyPI's CPU wheel.
+# The Python runner has no JVM. Omit Ray's bundled Java worker and its JARs.
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \
     PINNED_TORCHVISION=$(python3 -c "import importlib.metadata as m; print(m.version('torchvision'))") && \
@@ -874,7 +901,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/torch-override.txt && \
     echo "fastapi[standard]>=0.115.0,<0.137.0" >> /tmp/torch-override.txt && \
     uv pip install ray[default] fastsafetensors instanttensor \
-        --override /tmp/torch-override.txt
+        --override /tmp/torch-override.txt && \
+    rm -rf /usr/local/lib/python3.12/dist-packages/ray/jars
 
 # B12X is supplied by FlashInfer, including its CuTe cache-integrity fix.
 
@@ -899,3 +927,12 @@ RUN rm /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2 && \
     
 # Build metadata (generated by build-and-copy.sh)
 COPY build-metadata.yaml /workspace/build-metadata.yaml
+
+# The metadata includes this build's timestamp. Refresh the runner even when
+# the CUDA image and all wheel layers are cached. Keep the locally built NCCL.
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    apt-mark hold libnccl2 libnccl-dev && \
+    apt-get -o Acquire::Retries=3 -o APT::Get::Always-Include-Phased-Updates=true \
+        --with-new-pkgs --no-install-recommends -y upgrade && \
+    apt-mark unhold libnccl2 libnccl-dev && \
+    apt-get check && rm -rf /var/lib/apt/lists/*
