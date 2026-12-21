@@ -342,6 +342,25 @@ for additional launcher options.
 
 ## CHANGELOG
 
+### 2026-12-21
+
+#### More proven sudoingX v2.1 patches for the DeepSeek-V4.1-Flash-1214 EXL3 stack
+
+The `dsv41-exl3` vLLM series now carries 26 patches: the 20 vendored
+`dgx-spark-deepseek-v41` v1.1 patches plus six v2.1 patches (0023, 0024,
+0027, 0028, 0032, 0038; upstream commit `a66a7f29`, Apache-2.0) that are
+compatible with the pin `6e517b15`, the plugin pin `cc59c360`, and the
+drinkme 1214 layer without changing any of its 26 manifest files. The recipe
+now turns on the RoPE table cap (0024, default), row-parallel Engram `wkv`
+(0028, with `EXL3_RDMA_AR_MAX_KB=1024`), concurrent SM12x MXFP8 bmm streams
+(0032), and the fused confidence depth rule (0038); 0027 is vendored but
+its flag stays off under the recipe's probabilistic DSpark drafting (it
+requires greedy drafts, as in upstream v2.1). The other eleven v2.1 patches
+were skipped with documented reasons (v2.1 plugin dependency, conflict with
+the drinkme layer, or superseded). See
+`docs/research/deepseek-v4.1-more-patches.md` for the proof bar, candidate
+matrix, and validation.
+
 ### 2026-12-20
 
 #### Experimental DeepSeek-V4.1-Flash-1214 EXL3 recipe for dual Sparks
@@ -357,8 +376,9 @@ The recipe builds on the regular lane with a Qwen3.8-style patchset instead
 of a separate Dockerfile or enable flag: its `--vllm-ref` pins upstream
 vLLM `6e517b15c1833cf72a7f557ee32524d98682e617`, the tree the sudoingX
 patches are anchored to. The `Dockerfile` self-gates on that pin: the series
-(`docker/patches/dsv41-exl3/vllm/`, the 20 sudoingX `dgx-spark-deepseek-v41`
-v1.1 patches, vendored unmodified, Apache-2.0) applies only when the
+(`docker/patches/dsv41-exl3/vllm/`, currently 26 patches: 20 sudoingX
+`dgx-spark-deepseek-v41` v1.1 patches plus the six compatible v2.1 patches
+added 2026-12-21, vendored unmodified, Apache-2.0) applies only when the
 checked-out tree is the pinned commit, and the runner's EXL3 component block
 builds only when the wheel's recorded commit matches. The components are
 ExLlamaV3 v1.6.0 (MIT), the `vllm_exl3_moe` plugin, and the

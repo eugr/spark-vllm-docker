@@ -323,6 +323,12 @@ class PatchSeriesTests(unittest.TestCase):
             "0019-dsv41-short-ctx-graph-twins.patch",
             "0020-dsv41-flat-verify-attention.patch",
             "0021-dsv41-mhc-fused-post-collapse.patch",
+            "0023-dsv41-dspark-conf-calibration.patch",
+            "0024-dsv41-rope-table-cap.patch",
+            "0027-greedy-verify-local-argmax.patch",
+            "0028-dsv41-engram-wkv-rowpar.patch",
+            "0032-sm12x-mxfp8-bmm-group-streams.patch",
+            "0038-dspark-depth-rule-fused.patch",
         ]
         names = [
             line.strip()

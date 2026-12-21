@@ -111,7 +111,9 @@ env:
   EXL3_ROUTER: "1"
   EXL3_SMOE_FLAGS: "-DSMOE_RUNFLAGS=1"
   EXL3_RDMA_AR: "1"
-  EXL3_RDMA_AR_MAX_KB: "512"
+  # Row-parallel Engram's [tokens, 25600] all-reduce is 51.2 KB a token; 1024
+  # also covers the v2.1 recipe's 6-row verify step (307 KB) on the RDMA ring.
+  EXL3_RDMA_AR_MAX_KB: "1024"
   EXL3_RDMA_MHC: "1"
   EXL3_RDMA_GID: "1"
   VLLM_DSV41_MHC_OVERLAP: "1"
@@ -125,6 +127,19 @@ env:
   VLLM_DSPARK_MARKOV_CACHE: "/opt/dsv41-1214/data/markov_top_tokens.json"
   VLLM_DSPARK_MARKOV_CACHE_ROWS: "2048"
   VLLM_DSPARK_LOCAL_ARGMAX: "0"
+  # Proven v2.1 patches vendored in docker/patches/dsv41-exl3/vllm:
+  # 0028 (row-parallel Engram wkv, rounding-class, +1.2/3.3/1.9% in v2.1's
+  # A/B), 0032 (bit-exact concurrent SM12x MXFP8 bmm streams), 0038 (fused
+  # conf depth rule; only the verify depth can move at a near-tie). 0024
+  # (RoPE table cap) is on by default; VLLM_DSV41_ROPE_CAP=0 restores full
+  # tables. 0027 (bit-exact greedy verify from the vocab-shard argmax) is
+  # vendored but not enabled here: probabilistic DSpark drafting allocates
+  # draft logits, so the patch declines the fast path at startup; upstream
+  # v2.1 runs greedy drafting with VLLM_DSPARK_LOCAL_ARGMAX=1 instead. Only
+  # set VLLM_GREEDY_LOCAL_ARGMAX=1 together with that greedy-draft profile.
+  VLLM_ENGRAM_WKV_ROWPAR: "1"
+  VLLM_SM12X_BMM_STREAMS: "1"
+  VLLM_DSPARK_DEPTH_FUSED: "1"
   # TP_SOCKET_IFNAME is intentionally not set here: launch-cluster.sh exports
   # it from the saved .env (ETH_IF from autodiscovery) for every recipe.
   NCCL_CROSS_NIC: "0"

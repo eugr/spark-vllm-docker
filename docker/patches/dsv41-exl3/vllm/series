@@ -1,4 +1,5 @@
-# DeepSeek-V4.1-Flash EXL3 patchset (sudoingX dgx-spark-deepseek-v41 v1.1).
+# DeepSeek-V4.1-Flash EXL3 patchset (sudoingX dgx-spark-deepseek-v41 v1.1
+# plus the portable, proven v2.1 subset).
 #
 # Applied by the regular Dockerfile's vllm-builder stage, self-gating: only
 # when the checked-out tree equals the pinned commit
@@ -6,11 +7,23 @@
 # vllm-project/vllm repository. Every patch below is anchored to that tree;
 # any other ref skips the series (the build is unaffected).
 #
-# Vendored unmodified from sudoingX/dgx-spark-deepseek-v41 @
+# 0001-0021: vendored unmodified from sudoingX/dgx-spark-deepseek-v41 @
 # cc59c3609e8e671418f39eb92aa16b0e4f770b77 (Apache-2.0), patches/ directory.
 # The upstream numbering skips 0009 (withdrawn); 0000 is an upstream README,
 # not a patch. Order below is the application order (also the Sybil image
-# build order). See README.md in this directory for the full provenance.
+# build order).
+#
+# 0023, 0024, 0027, 0028, 0032, 0038: vendored unmodified from the same
+# upstream project's v2.1 release @
+# a66a7f291097df7f44828911c67dd4d8d3c4c5ae (Apache-2.0). These are the
+# v2.1 patches that require neither the v2.1 plugin's new kernels nor changes
+# to any of the 26 files in the drinkme 1214 layer's before/after.sha256
+# manifests, so the drinkme patch groups still apply with GNU patch
+# --forward --fuzz=0 and the manifest verification is unchanged. See
+# docs/research/deepseek-v4.1-more-patches.md for the proof and compatibility
+# matrix; upstream v2.1 patches 0025, 0026, 0029-0031, 0033-0037 and 0039 are
+# not vendored because they need the v2.1 plugin, conflict with the drinkme
+# layer, or are superseded by it.
 0001-gb10-swa-indexer-geometry-pr56509.patch
 0002-engram-disk-offload.patch
 0003-dsv41-compressor-ring-null-block-pr58560.patch
@@ -31,3 +44,9 @@
 0019-dsv41-short-ctx-graph-twins.patch
 0020-dsv41-flat-verify-attention.patch
 0021-dsv41-mhc-fused-post-collapse.patch
+0023-dsv41-dspark-conf-calibration.patch
+0024-dsv41-rope-table-cap.patch
+0027-greedy-verify-local-argmax.patch
+0028-dsv41-engram-wkv-rowpar.patch
+0032-sm12x-mxfp8-bmm-group-streams.patch
+0038-dspark-depth-rule-fused.patch
