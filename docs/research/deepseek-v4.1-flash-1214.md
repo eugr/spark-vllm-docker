@@ -764,13 +764,22 @@ pattern.
   torch pins (`2.13.0`/`0.28.0`/`2.11.0`) that mirror the measured stack's
   base image. Every other build is unaffected (series skipped, components
   skipped).
-- **Builder stage.** `docker/patches/dsv41-exl3/vllm/` holds the 20 sudoingX
-  `dgx-spark-deepseek-v41` v1.1 patches (0001-0008, 0010-0021; upstream
-  numbering skips the withdrawn 0009), vendored unmodified from
-  `sudoingX/dgx-spark-deepseek-v41@cc59c360` (Apache-2.0), applied by
+- **Builder stage.** `docker/patches/dsv41-exl3/vllm/` holds the 26-patch
+  sudoingX `dgx-spark-deepseek-v41` series, applied by
   `docker/apply_patch_series.sh` in `vllm/series` order when the checkout
-  matches the pin. The qwen3.8 preset series is auto-skipped for non-main
-  refs, so the two series never mix.
+  matches the pin: the 20 v1.1 patches (0001-0008, 0010-0021; upstream
+  numbering skips the withdrawn 0009), vendored unmodified from
+  `sudoingX/dgx-spark-deepseek-v41@cc59c360` (Apache-2.0), plus six
+  compatible v2.1 patches (0023, 0024, 0027, 0028, 0032, 0038), vendored
+  unmodified from `sudoingX/dgx-spark-deepseek-v41@a66a7f29` (Apache-2.0).
+  The six v2.1 patches require neither the v2.1 plugin nor any change to the
+  drinkme manifests; 0024 is on by default, and the recipe enables 0028,
+  0032, and 0038, while 0027 stays off under the recipe's probabilistic
+  DSpark drafting (it needs greedy drafts). The other eleven v2.1 patches
+  are omitted because they need the v2.1 plugin, conflict with the drinkme
+  layer, or are superseded by it — see
+  `docs/research/deepseek-v4.1-more-patches.md`. The qwen3.8 preset series
+  is auto-skipped for non-main refs, so the two series never mix.
 - **Runner stage.** A `.vllm-commit`-gated block builds ExLlamaV3
   `151539c7` (MIT) for the stage's `TORCH_CUDA_ARCH_LIST`, clones the sudoingX
   recipe at `cc59c360` to build/install the `vllm_exl3_moe` plugin (entry-point
@@ -804,6 +813,23 @@ Status: dry-run and script-level validation only (recipe dry-run, patch-series
 content checks, `build-and-copy.sh` arg wiring tests). The image build itself
 (arm64 + CUDA, hours-long vLLM compile) and the live dual-Spark test must run
 on real hardware.
+
+**Follow-up (2026-12-21): more proven patches from sudoingX v2.1.**
+`sudoingX/dgx-spark-deepseek-v41` v2.1 (`a66a7f291097df7f44828911c67dd4d8d3c4c5ae`)
+adds 17 patches (0023-0039) on the same vLLM `6e517b15` pin; six are
+compatible with this stack's plugin `cc59c360` and drinkme 1214 layer without
+touching any manifest file and are now vendored in the series: 0023, 0024,
+0027, 0028, 0032, 0038. 0024 (RoPE table cap, ~0.37 GiB/rank) is active by
+default; the recipe enables 0028 (row-parallel Engram wkv, rounding-class),
+0032 (concurrent SM12x MXFP8 bmm streams, bit-exact), 0038 (fused conf depth
+rule, tokens unchanged), and sets `EXL3_RDMA_AR_MAX_KB=1024` for 0028.
+0027 (greedy verify from a vocab-shard argmax, bit-exact) is vendored but its
+flag is left off: this recipe keeps Avifenesh's probabilistic DSpark drafting,
+under which the speculator allocates `draft_logits` and patch 0027 declines
+the fast path; upstream v2.1 instead runs greedy drafting with
+`VLLM_DSPARK_LOCAL_ARGMAX=1`. The other eleven v2.1 patches need the v2.1
+plugin, conflict with the drinkme layer, or are superseded by it. Evidence,
+per-patch decisions, and validation: `docs/research/deepseek-v4.1-more-patches.md`.
 
 ---
 

@@ -15,6 +15,14 @@ consumers:
    manifests with the three files the regular lane's own builder patches
    legitimately change excluded (`docker/patches/dsv41-exl3/manifest-exclusions.txt`);
    the excluded files stay fail-closed through patch's own context matching.
+   The regular build's vLLM series also carries six compatible sudoingX v2.1
+   patches from `docker/patches/dsv41-exl3/vllm/` (0023, 0024, 0027, 0028,
+   0032, 0038); they touch none of the 26 manifest files, so `before.sha256`,
+   `after.sha256`, and `manifest-exclusions.txt` are unchanged and the six
+   patch groups still apply (see
+   `docs/research/deepseek-v4.1-more-patches.md`). The runtime fallback on
+   the published Sybil image keeps that image's v1.1 series and matching
+   manifests.
    The kernel modules and sources are installed at stable paths, the pinned
    1214 prompt encoder is installed, and `prebuild_image.py` precompiles the
    JIT extensions into the image-baked cache.
