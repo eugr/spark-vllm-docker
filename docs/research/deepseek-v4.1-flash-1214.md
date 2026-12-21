@@ -681,7 +681,9 @@ that.
   mod, upstream's measured env/flags adapted to this repo's launcher
   (node ranks/master addresses come from `launch-cluster.sh`;
   `TORCH_EXTENSIONS_DIR` redirected into the host-mounted `~/.cache/vllm` so
-  JIT builds persist; fabric/NCCL vars per the repo's RoCE conventions).
+  JIT builds persist; fabric/NCCL vars per the repo's RoCE conventions;
+  `EXL3_RDMA_GID=1` because both twin RoCE functions carry the link-local GID
+  at index 1 while the plugin default index 3 is primary-function-only).
 - `mods/deepseek-v4.1-flash-1214-spark/` — vendored patch groups, kernels,
   sha256 manifests, prebuild/check-scratch scripts and notices from
   `avifenesh/drinkme@81b9992` (Apache-2.0), with a `run.sh` adapting upstream

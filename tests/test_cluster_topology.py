@@ -326,6 +326,7 @@ save_config
         self.assertEqual(self.config.read_text(), original)
         self.run_script("save.sh", str(self.config), input="y\ny\ny\ny\ny\n")
         saved = self.config.read_text()
+        self.assertIn("CONTAINER_EXL3_RDMA_GID=1\n", saved)
         self.assertIn("CONTAINER_NCCL_ALGO=Ring\n", saved)
         self.assertIn("CLUSTER_LINKS=", saved)
         self.assertNotIn("COPY_HOSTS=", saved)
@@ -420,6 +421,22 @@ class RecipeTests(unittest.TestCase):
                                     capture_output=True, text=True, cwd=ROOT)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("requires NCCL_ALGO=Ring", result.stdout)
+
+    def test_exl3_recipe_sets_shared_gid_and_cli_can_override(self):
+        recipe_name = "deepseek-v4.1-flash-1214"
+        recipe = self.runner.load_recipe(ROOT / "recipes" / f"{recipe_name}.yaml")
+        self.assertEqual(recipe["env"].get("EXL3_RDMA_GID"), "1")
+        self.assertNotIn("EXL3_RDMA_DEVICES", recipe["env"])
+        base = [sys.executable, str(ROOT / "run-recipe.py"), recipe_name, "--dry-run",
+                "--config", "/dev/null", "-n", "10.0.0.1,10.0.0.2"]
+        result = subprocess.run(base, capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("-e EXL3_RDMA_GID=1", result.stdout)
+        result = subprocess.run([*base, "-e", "EXL3_RDMA_GID=3"],
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("-e EXL3_RDMA_GID=3", result.stdout)
+        self.assertNotIn("-e EXL3_RDMA_GID=1", result.stdout)
 
     def test_cached_model_is_distributed_to_every_ring_worker(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env") as file:

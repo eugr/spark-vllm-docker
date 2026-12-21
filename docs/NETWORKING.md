@@ -1018,8 +1018,10 @@ This example shows one rail per cable; discovery saves every verified addressed
 rail. Existing `LOCAL_IP`, `ETH_IF`, and `IB_IF` fields remain in the file.
 Discovery also saves the existing NCCL settings `CONTAINER_NCCL_ALGO=Ring`,
 `CONTAINER_NCCL_NET_PLUGIN=none`, `CONTAINER_NCCL_IB_SUBNET_AWARE_ROUTING=1`, and
-`CONTAINER_NCCL_IB_MERGE_NICS=0`. There is no additional topology type, rank-order
-list, SSH user, or saved copy-route table.
+`CONTAINER_NCCL_IB_MERGE_NICS=0`, plus `CONTAINER_EXL3_RDMA_GID=1` for the
+two-device EXL3 RDMA all-reduce (forwarded as `-e EXL3_RDMA_GID=1`). There is
+no additional topology type, rank-order list, SSH user, or saved copy-route
+table.
 
 For a ring, launch validation checks the selected ranks, including any trimming
 caused by the requested parallelism. The native backend preserves rank placement;

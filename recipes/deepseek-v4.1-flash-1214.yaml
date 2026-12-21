@@ -43,6 +43,13 @@
 # Recommended on Spark's shared memory: add --earlyoom with a 1.5 GiB
 # MemAvailable floor, e.g. --earlyoom-args "-M 1572864,102400 -s 100 -r 60".
 #
+# EXL3_RDMA_GID is set to 1 for the two-device RDMA all-reduce: both twin
+# functions of the active RoCE port carry the link-local RoCEv2 GID at index 1,
+# while the plugin's default index 3 (IPv4) exists only on the primary
+# function, which fails with "transport retry counter exceeded" when both
+# twins are used. Override with -e EXL3_RDMA_GID=... or select one device via
+# -e EXL3_RDMA_DEVICES=... if the fabric requires a different GID.
+#
 # Vision profile (upstream tested: 1 image, 131072-token limit):
 #   ... -- --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 2048 \
 #       --kv-cache-memory-bytes 671088640 --limit-mm-per-prompt '{"image":1}' \
@@ -106,6 +113,7 @@ env:
   EXL3_RDMA_AR: "1"
   EXL3_RDMA_AR_MAX_KB: "512"
   EXL3_RDMA_MHC: "1"
+  EXL3_RDMA_GID: "1"
   VLLM_DSV41_MHC_OVERLAP: "1"
   VLLM_DSV41_MHC_FUSED_POST: "1"
   VLLM_SHORT_CTX_BOUNDS: "512,1025"
