@@ -89,6 +89,14 @@ Runtime flow only:
   a different 1214 revision will fail the check by design.
 - **Hardware**: two DGX Sparks (GB10) with a RoCE link, ~112 GiB
   `MemAvailable` per idle node, local NVMe for the weights.
+- **RoCE GID**: `recipes/deepseek-v4.1-flash-1214.yaml` sets
+  `EXL3_RDMA_GID=1` so the two-device EXL3 RDMA all-reduce uses the link-local
+  RoCEv2 GID present on both twin functions of the active port. Only the
+  primary function carries IPv4 GID 3 (the plugin's default), which fails with
+  `transport retry counter exceeded` when both twins are named. The recipe
+  sets it, and autodiscovery saves `CONTAINER_EXL3_RDMA_GID=1` in `.env`; set
+  the same variable in the runtime-mod flow. `-e EXL3_RDMA_DEVICES=...` can
+  select a single device instead.
 
 ## Provenance and licensing
 

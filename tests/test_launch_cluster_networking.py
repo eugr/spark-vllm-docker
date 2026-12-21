@@ -159,13 +159,17 @@ raise SystemExit(subprocess.run(['bash', '-c', command], env=env).returncode)
 
     def test_container_config_overrides_solo_defaults(self):
         config = (CLUSTER_CONFIG + "CONTAINER_GLOO_SOCKET_IFNAME=custom0\n"
-                  "CONTAINER_VLLM_HOST_IP=192.0.2.10\nCONTAINER_NCCL_IB_DISABLE=0\n")
+                  "CONTAINER_VLLM_HOST_IP=192.0.2.10\nCONTAINER_NCCL_IB_DISABLE=0\n"
+                  "CONTAINER_EXL3_RDMA_GID=1\n")
         calls = self.launch("--solo", config=config)
         self.assertEqual(len(calls), 1)
         env = self.container_env(calls[0])
         self.assertEqual(env["GLOO_SOCKET_IFNAME"], "custom0")
         self.assertEqual(env["VLLM_HOST_IP"], "192.0.2.10")
         self.assertEqual(env["NCCL_IB_DISABLE"], "0")
+        self.assertEqual(env["EXL3_RDMA_GID"], "1")
+        calls = self.launch("--solo", "-e", "EXL3_RDMA_GID=3", config=config)
+        self.assertEqual(self.container_env(calls[0])["EXL3_RDMA_GID"], "3")
 
     def test_environment_overrides_and_literal_values_reach_every_container(self):
         marker = self.fixture / "unexpected-expansion"

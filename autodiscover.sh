@@ -504,6 +504,9 @@ save_config() {
         echo "LOCAL_IP=$LOCAL_IP"
         echo "ETH_IF=$ETH_IF"
         echo "IB_IF=$IB_IF"
+        # Two-device EXL3 RDMA all-reduce needs the link-local RoCEv2 GID
+        # shared by both twin functions of each active port.
+        echo "CONTAINER_EXL3_RDMA_GID=1"
         if [[ -n "${DOTENV_CLUSTER_LINKS:-}" ]]; then
             printf "CLUSTER_LINKS='%s'\n" "$DOTENV_CLUSTER_LINKS"
         fi

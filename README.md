@@ -389,7 +389,14 @@ Sparks; the recipe header lists the first-build tuning risks (FlashInfer
 ref, main-anchored regular-lane patches at the older pinned ref). It
 reproduces the upstream recipe's measured configuration (DSpark k=5,
 disk-backed Engram tables) with a 512K-token context default; upstream
-measured a 1M-token text profile. See
+measured a 1M-token text profile. It sets `EXL3_RDMA_GID=1` for the
+two-device EXL3 RDMA all-reduce: both RoCE twins carry the link-local
+RoCEv2 GID at index 1, while the plugin's default GID 3 (IPv4) exists only
+on a port's primary function and fails with `transport retry counter
+exceeded` when both twins are used. CLI `-e EXL3_RDMA_GID=...` or a
+single-device `-e EXL3_RDMA_DEVICES=...` override remains available.
+Autodiscovery also saves `CONTAINER_EXL3_RDMA_GID=1` in `.env` (forwarded as
+`-e EXL3_RDMA_GID=1`). See
 `docs/research/deepseek-v4.1-flash-1214.md` for the full analysis.
 
 ### 2026-12-18
@@ -2458,6 +2465,13 @@ network topology prevents autodiscovery from working.
 CONTAINER_NCCL_NET_PLUGIN=none
 CONTAINER_NCCL_IB_SUBNET_AWARE_ROUTING=1
 CONTAINER_NCCL_IB_MERGE_NICS=0
+```
+
+**EXL3 RDMA GID** (written automatically by autodiscovery for two-device RoCE
+all-reduce; override in `.env` or with `-e EXL3_RDMA_GID=...`):
+
+```dotenv
+CONTAINER_EXL3_RDMA_GID=1
 ```
 
 **Example `.env` for a standard 2-node cluster:**
