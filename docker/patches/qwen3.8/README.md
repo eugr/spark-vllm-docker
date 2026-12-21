@@ -113,8 +113,10 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
-The regular series targets vLLM `db6f004d7f6b3438aae17f4b006af7d11aa0d8e3`
-and FlashInfer `3366225922d3fe4a84dd2010dae663015dd43a1b`.
+The regular series applies to vLLM `d743315c93bb45410426d4e819dbd9f076092cf9`
+and FlashInfer `b1b45062553747256233867f49f238fc6d19b60f`. Patch 21 carries
+the current #60226 head, `28c245c0f874c31e11b437503e94174446b1b361`,
+on top of the combined sparse-head implementation in patch 03.
 Qwen4Exp PR #72364 merged at PR head `ae6dbc014e2bdac04bd28e776efe294117323c22`.
 The target supplies the PR changes. The local trained-state selection,
 extraction test and documentation still apply on top. The remaining vendored
