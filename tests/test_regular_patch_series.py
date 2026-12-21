@@ -159,16 +159,7 @@ class PatchSeriesTests(unittest.TestCase):
     def test_docker_vllm_selection_respects_presets_and_repository(self):
         self.patch("first.patch", "feature", "first\n")
         (self.series / "series").write_text("first.patch\n")
-        dockerfile = (PROJECT / "Dockerfile").read_text()
-        block = next(
-            block for block in re.split(r"(?m)^RUN ", dockerfile)
-            if block.startswith("set -eux;") and 'VLLM_ALL_PRS=""' in block
-        ).split("\n\n# Targeted production subset", 1)[0]
-        block = block.replace("/tmp/apply_patch_series.sh", str(APPLIER)).replace(
-            "/tmp/regular-vllm", str(self.series)
-        )
-        # Stop before the existing network-fetching custom PR loop.
-        block = block.split("    for pr in $VLLM_SELECTED_PRESET_PRS", 1)[0] + " true\n"
+        block = self.extract_vllm_series_block()
         cases = [
             (UPSTREAM["vllm"], "main", "", "", True),
             (UPSTREAM["vllm"], "main", "0", "", False),
@@ -185,12 +176,198 @@ class PatchSeriesTests(unittest.TestCase):
                     ["sh", "-c", block], cwd=self.source, text=True, capture_output=True,
                     env={**os.environ, "VLLM_REPO": repository, "VLLM_REF": ref,
                          "VLLM_APPLY_PRESET_PRS": preset, "VLLM_PRS": prs,
-                         "VLLM_PRESET_PRS": ""},
+                         "VLLM_PRESET_PRS": "",
+                         "DSV41_EXL3_VLLM_PIN": "6e517b15c1833cf72a7f557ee32524d98682e617"},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
                     (self.source / "feature").read_text(), "first\n" if expected else "base\n"
                 )
+
+    def extract_vllm_series_block(self):
+        dockerfile = (PROJECT / "Dockerfile").read_text()
+        block = next(
+            block for block in re.split(r"(?m)^RUN ", dockerfile)
+            if block.startswith("set -eux;") and 'VLLM_ALL_PRS=""' in block
+        ).split("\n\n# Targeted production subset", 1)[0]
+        block = block.replace("/tmp/apply_patch_series.sh", str(APPLIER))
+        block = block.replace("/tmp/regular-vllm", str(self.series))
+        # Stop before the existing network-fetching custom PR loop.
+        return block.split("    for pr in $VLLM_SELECTED_PRESET_PRS", 1)[0] + " true\n"
+
+    def test_dsv41_exl3_series_applies_only_on_the_pinned_tree(self):
+        # The regular lane series the same RUN block also applies.
+        self.patch("first.patch", "feature", "first\n")
+        (self.series / "series").write_text("first.patch\n")
+        # A second series standing in for docker/patches/dsv41-exl3/vllm.
+        dsv41_series = self.root / "dsv41-patches"
+        dsv41_series.mkdir()
+        (self.source / "dsv41-feature").write_text("base\n")
+        self.git("add", ".")
+        self.commit()
+        (self.source / "dsv41-feature").write_text("dsv41\n")
+        self.git("add", ".")
+        (dsv41_series / "dsv41.patch").write_text(
+            self.git("diff", "--cached", "--binary", "--full-index")
+        )
+        (dsv41_series / "series").write_text("dsv41.patch\n")
+        self.commit()
+        dsv41_pre = self.git("rev-parse", "HEAD~1").strip()
+        other_pin = "0" * 40
+
+        marker = self.root / "dsv41-exl3-commit"
+        block = (
+            self.extract_vllm_series_block()
+            .replace("/tmp/dsv41-exl3-vllm", str(dsv41_series))
+            .replace("/workspace/.dsv41-exl3-commit", str(marker))
+        )
+        cases = [
+            (UPSTREAM["vllm"], dsv41_pre, True),
+            (UPSTREAM["vllm"], other_pin, False),
+            ("https://github.com/local-inference-lab/vllm", dsv41_pre, False),
+        ]
+        for repository, pin, expected in cases:
+            with self.subTest(repository=repository, pin=pin):
+                self.git("checkout", "-q", dsv41_pre)
+                marker.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["sh", "-c", block], cwd=self.source, text=True, capture_output=True,
+                    env={**os.environ, "VLLM_REPO": repository, "VLLM_REF": "main",
+                         "VLLM_APPLY_PRESET_PRS": "", "VLLM_PRS": "",
+                         "VLLM_PRESET_PRS": "", "DSV41_EXL3_VLLM_PIN": pin},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                applied = (self.source / "dsv41-feature").read_text() == "dsv41\n"
+                self.assertEqual(applied, expected)
+
+                # Simulate the builder->runner handoff: the dump-refs step
+                # copies the marker into the wheel set, while .vllm-commit
+                # records the post-series HEAD (a descendant of the pin once
+                # patch commits moved it). The runner gates on the marker.
+                wheels = self.root / "wheels"
+                wheels.mkdir(exist_ok=True)
+                (wheels / ".vllm-commit").write_text(
+                    self.git("rev-parse", "HEAD").strip() + "\n"
+                )
+                if marker.exists():
+                    (wheels / ".dsv41-exl3-commit").write_text(marker.read_text())
+                elif (wheels / ".dsv41-exl3-commit").exists():
+                    (wheels / ".dsv41-exl3-commit").unlink()
+                gate = subprocess.run(
+                    ["sh", "-c",
+                     'if [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then echo fired; fi',
+                     "sh", str(wheels / ".dsv41-exl3-commit"), pin],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(gate.stdout.strip() == "fired", expected)
+                if expected:
+                    # The marker is what makes the handoff work: the
+                    # post-series HEAD in .vllm-commit is never the pin.
+                    self.assertNotEqual(
+                        (wheels / ".vllm-commit").read_text().strip(), pin
+                    )
+
+    def test_dsv41_exl3_gates_are_pinned_in_both_dockerfile_stages(self):
+        dockerfile = (PROJECT / "Dockerfile").read_text()
+        pin = "6e517b15c1833cf72a7f557ee32524d98682e617"
+        self.assertEqual(
+            dockerfile.count(f"ARG DSV41_EXL3_VLLM_PIN={pin}"), 2,
+            "builder and runner stages must gate on the same pinned tree",
+        )
+        self.assertIn(
+            'if [ "$(git rev-parse HEAD)" = "$DSV41_EXL3_VLLM_PIN" ] && \\',
+            dockerfile,
+            "builder stage must self-gate the series on the checked-out commit",
+        )
+        self.assertIn(
+            '[ "$DSV41_REQUESTED_REPO" = "https://github.com/vllm-project/vllm" ]; then',
+            dockerfile,
+            "builder gate must also require the upstream repository",
+        )
+        self.assertIn(
+            "git rev-parse HEAD > /workspace/.dsv41-exl3-commit",
+            dockerfile,
+            "builder stage must record the requested commit before the series moves HEAD",
+        )
+        self.assertIn(
+            "cp /workspace/.dsv41-exl3-commit /workspace/wheels/.dsv41-exl3-commit",
+            dockerfile,
+            "dump-refs step must carry the marker into the wheel set",
+        )
+        self.assertIn(
+            '[ "$(cat /workspace/vllm-wheels/.dsv41-exl3-commit)" = "$DSV41_EXL3_VLLM_PIN" ]',
+            dockerfile,
+            "runner stage must gate the EXL3 components on the builder's marker",
+        )
+
+    def test_dsv41_exl3_series_files_are_complete(self):
+        series_dir = PROJECT / "docker/patches/dsv41-exl3/vllm"
+        expected = [
+            "0001-gb10-swa-indexer-geometry-pr56509.patch",
+            "0002-engram-disk-offload.patch",
+            "0003-dsv41-compressor-ring-null-block-pr58560.patch",
+            "0004-sm12x-fp8-wo-a-bmm.patch",
+            "0005-dsv41-lm-head-quant-config.patch",
+            "0006-dsv41-dense-quant-hooks.patch",
+            "0007-dsv41-head-pieces-mapper.patch",
+            "0008-dsv41-dspark-topk-markov.patch",
+            "0010-dsv41-dspark-verify-depth-policy.patch",
+            "0011-dsv41-dspark-markov-bias-cache.patch",
+            "0012-dsv41-dspark-local-draft-argmax.patch",
+            "0013-mq-remote-reader-spin.patch",
+            "0014-dsv41-mhc-overlap-gb10.patch",
+            "0015-engram-disk-spin-reader.patch",
+            "0016-dsv4-moe-oot-fused-forward.patch",
+            "0017-dsv4-l2pf-register-hook.patch",
+            "0018-moe-runner-gate-first.patch",
+            "0019-dsv41-short-ctx-graph-twins.patch",
+            "0020-dsv41-flat-verify-attention.patch",
+            "0021-dsv41-mhc-fused-post-collapse.patch",
+        ]
+        names = [
+            line.strip()
+            for line in (series_dir / "series").read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(names, expected)
+        for name in names:
+            patch = series_dir / name
+            self.assertTrue(patch.is_file(), f"missing series patch: {name}")
+            self.assertGreater(patch.stat().st_size, 0, f"empty series patch: {name}")
+            self.assertRegex(
+                patch.read_text(), r"(?m)^(diff --git a/|--- a/)",
+                f"not an applicable diff: {name}"
+            )
+
+    def test_dsv41_exl3_manifest_exclusions_exist_in_the_vendored_manifests(self):
+        exclusions = (PROJECT / "docker/patches/dsv41-exl3/manifest-exclusions.txt")
+        mod_dir = PROJECT / "mods/deepseek-v4.1-flash-1214-spark"
+        paths = [
+            line.strip()
+            for line in exclusions.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertTrue(paths)
+        for manifest in ("before.sha256", "after.sha256"):
+            lines = [
+                line for line in (mod_dir / manifest).read_text().splitlines()
+                if line.strip()
+            ]
+            covered = {
+                line.split("  ", 1)[1].strip()
+                for line in lines
+            }
+            for path in paths:
+                self.assertIn(path, covered, f"{path} missing from {manifest}")
+            # The build-time filter must remove exactly the excluded lines.
+            removed = [
+                line for line in lines
+                if any(pattern in line for pattern in paths)
+            ]
+            self.assertEqual(
+                len(removed), len(paths),
+                f"{manifest}: the filter must remove exactly {len(paths)} lines",
+            )
 
     def apply_upstream_excerpt(self, patch_name, path, fixture, hunk_terms=(), project="vllm"):
         target = self.source / path

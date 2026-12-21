@@ -1,0 +1,33 @@
+# DeepSeek-V4.1-Flash EXL3 patchset (sudoingX dgx-spark-deepseek-v41 v1.1).
+#
+# Applied by the regular Dockerfile's vllm-builder stage, self-gating: only
+# when the checked-out tree equals the pinned commit
+# 6e517b15c1833cf72a7f557ee32524d98682e617 from the upstream
+# vllm-project/vllm repository. Every patch below is anchored to that tree;
+# any other ref skips the series (the build is unaffected).
+#
+# Vendored unmodified from sudoingX/dgx-spark-deepseek-v41 @
+# cc59c3609e8e671418f39eb92aa16b0e4f770b77 (Apache-2.0), patches/ directory.
+# The upstream numbering skips 0009 (withdrawn); 0000 is an upstream README,
+# not a patch. Order below is the application order (also the Sybil image
+# build order). See README.md in this directory for the full provenance.
+0001-gb10-swa-indexer-geometry-pr56509.patch
+0002-engram-disk-offload.patch
+0003-dsv41-compressor-ring-null-block-pr58560.patch
+0004-sm12x-fp8-wo-a-bmm.patch
+0005-dsv41-lm-head-quant-config.patch
+0006-dsv41-dense-quant-hooks.patch
+0007-dsv41-head-pieces-mapper.patch
+0008-dsv41-dspark-topk-markov.patch
+0010-dsv41-dspark-verify-depth-policy.patch
+0011-dsv41-dspark-markov-bias-cache.patch
+0012-dsv41-dspark-local-draft-argmax.patch
+0013-mq-remote-reader-spin.patch
+0014-dsv41-mhc-overlap-gb10.patch
+0015-engram-disk-spin-reader.patch
+0016-dsv4-moe-oot-fused-forward.patch
+0017-dsv4-l2pf-register-hook.patch
+0018-moe-runner-gate-first.patch
+0019-dsv41-short-ctx-graph-twins.patch
+0020-dsv41-flat-verify-attention.patch
+0021-dsv41-mhc-fused-post-collapse.patch

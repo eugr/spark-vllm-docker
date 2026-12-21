@@ -1,0 +1,782 @@
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -2232,11 +2232,14 @@
+                     use_all2all=use_all2all,
+                 )
+         else:
++            # Spark TP2: without expert parallelism the EP group has the TP ranks and no caller; a device communicator
++            # would pin a second set of NCCL network buffers (~1.15 GiB a rank on GB10, no GPUDirect).
+             _EP = init_model_parallel_group(
+                 group_ranks,
+                 get_world_group().local_rank,
+                 backend,
+                 group_name="ep",
++                use_device_communicator=parallel_config.enable_expert_parallel or use_all2all,
+                 use_all2all=use_all2all,
+             )
+ 
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -831,6 +831,20 @@
+     # within the flashmla_sparse workspace.
+     # For DeepSeek-V3.2, the max_model_len is 163840.
+     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
++    # The chunker uses this same bound to split multi-request prefills.
++    # Reserve one full context, not one context per request slot. A single
++    # request must fit; larger flattened batches are processed in chunks.
++    # Preserve the original budget for context-parallel layouts, whose
++    # replicated and padded rows require a separate bound.
++    parallel = vllm_config.parallel_config
++    if (parallel.decode_context_parallel_size == 1
++            and parallel.prefill_context_parallel_size == 1):
++        from math import lcm
++
++        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
++        ratios = getattr(text_config, "compress_ratios", ()) or ()
++        alignment = lcm(*(int(r) for r in ratios if int(r) > 0))
++        return ((max_model_len + alignment - 1) // alignment) * alignment
+     return max_model_len * 40
+ 
+ 
+@@ -992,8 +1006,17 @@
+         self.dcp_rank_tensor = torch.tensor(
+             self.dcp_rank, dtype=torch.int32, device=self.device
+         )
++        # The flattening decode path only uses num_decode_tokens <= max_num_seqs * next_n rows (checked in
++        # _prepare_decode_tensors), so it is sized for them, not for a prefill chunk: [max_num_batched_tokens,
++        # 1M / block] int32 was 192 + 96 MiB per builder at 3072. The varlen path's metadata kernel writes up to
++        # the decode_seq_lens capacity and keeps the full size.
++        expanded_rows = (
++            scheduler_config.max_num_batched_tokens
++            if self.supports_varlen
++            else scheduler_config.max_num_seqs * next_n
++        )
+         self.expanded_block_table_buffer = torch.zeros(
+-            (scheduler_config.max_num_batched_tokens, block_table_width),
++            (expanded_rows, block_table_width),
+             dtype=torch.int32,
+             device=self.device,
+         )
+@@ -1063,6 +1086,11 @@
+         spec_config = self.vllm_config.speculative_config
+         adaptive = bool(spec_config and spec_config.enable_adaptive_verification)
+         min_decode_len = int(decode_lens_cpu.min().item())
++        if num_decode_tokens > self.expanded_block_table_buffer.shape[0]:
++            raise RuntimeError(
++                f"{num_decode_tokens} decode tokens exceed the expanded block table "
++                f"({self.expanded_block_table_buffer.shape[0]} rows = max_num_seqs * next_n)"
++            )
+         if not use_native:
+             assert self.decode_seq_lens_buffer.dim() == 1
+             if (
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -2015,6 +2015,24 @@
+     return best_d
+ 
+ 
++def _splits_mixed_buckets_by_repeat(vllm_config: VllmConfig) -> bool:
++    """Whether a mixed-page bucket may split into single (KV, indexer) repeats.
++
++    DeepSeek-V4.1 gives every cache layer its own metadata (looked up by layer
++    name, so from that layer's own group block table) and its kernels address
++    pages through the layer's strided tensor view. Splitting the ratio-2 bucket
++    (three KV + indexer pairs) into one group per pair leaves every page, its
++    content and the kernels unchanged; only the block stride shrinks to one
++    pair (46,080 B instead of 138,240 B). The ratio-1 group (layer 20) then
++    pads nothing instead of 92,160 B per block, and each sliding-window group
++    holds one layer (8,640 B padding instead of 25,920 B).
++    """
++    model_config = vllm_config.model_config
++    return model_config is not None and model_config.hf_config.model_type == (
++        "deepseek_v41"
++    )
++
++
+ def _get_packed_kv_cache_groups(
+     vllm_config: VllmConfig,
+     kv_cache_spec: dict[str, KVCacheSpec],
+@@ -2061,6 +2079,7 @@
+     # Balanced buckets that mix page sizes must stay whole, so the largest one
+     # sets a floor on the repeats per group; larger single-size buckets are
+     # split down toward it. No such bucket means nothing needs packing.
++    # DeepSeek-V4.1 lifts the floor to single repeats (see the helper).
+     min_repeats_per_group = max(
+         (
+             spec.get_max_layers_per_page_size()
+@@ -2069,6 +2088,8 @@
+         ),
+         default=0,
+     )
++    if min_repeats_per_group and _splits_mixed_buckets_by_repeat(vllm_config):
++        min_repeats_per_group = 1
+     repeats_per_group = (
+         _approximate_gcd(
+             [
+--- a/vllm/v1/attention/backends/mla/sparse_swa.py
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from typing import Any, ClassVar, cast
+ 
+ import torch
+@@ -53,6 +53,24 @@
+ # deepseek_v41/sparse_mla.py.
+ _LAYER_TYPE_C1A = "c1a"
+ _LAYER_TYPE_C2A = "c2a"
++# build() overrides that, after the base build, derive only fields that do not
++# depend on the group's block table (sibling groups copy them; see
++# DeepseekSparseSWAMetadataBuilder.build_siblings). V4.1 FlashInfer: clamped
++# lengths, per-token sequence lengths, flat-verify lengths.
++_SIBLING_SAFE_BUILDS = frozenset(
++    {
++        "vllm.models.deepseek_v41.nvidia.flashinfer_sparse."
++        "DeepseekSparseSWAFlashInferMetadataBuilder.build",
++    }
++)
++# Metadata field per layer type's tile-scheduler plan.
++_TILE_SCHED_FIELDS = {
++    "tile_sched_swaonly": _LAYER_TYPE_SWAONLY,
++    "tile_sched_c4a": _LAYER_TYPE_C4A,
++    "tile_sched_c128a": _LAYER_TYPE_C128A,
++    "tile_sched_c1a": _LAYER_TYPE_C1A,
++    "tile_sched_c2a": _LAYER_TYPE_C2A,
++}
+ 
+ 
+ def _layer_type_for(compress_ratio: int) -> str:
+@@ -439,6 +457,27 @@
+     reorder_batch_threshold: int | None = None
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+     supports_draft_decode_metadata_update = True
++    # Sibling KV cache groups (same spec, same builder class, one layer each, as
++    # DeepSeek-V4.1's packed KV pool makes of its sliding-window caches) differ
++    # only in their block tables and slot mappings. build_siblings() builds the
++    # first group's metadata once, computes every group's window indices with
++    # one grouped kernel, and gives each group a copy that points at its own
++    # block table, slot mapping and index buffers. See attn_utils.
++    @property
++    def supports_sibling_build(self) -> bool:
++        """This class's build(), or an override reviewed to add only
++        block-table-independent fields after it (siblings copy those)."""
++        build = type(self).build
++        return build is DeepseekSparseSWAMetadataBuilder.build or (
++            f"{build.__module__}.{build.__qualname__}" in _SIBLING_SAFE_BUILDS
++        )
++
++    # Set by build_siblings() for the duration of one build(): the siblings'
++    # (builders, block tables), leader first.
++    _siblings: (
++        "tuple[list[DeepseekSparseSWAMetadataBuilder], list[torch.Tensor]] | None"
++    ) = None
++    _siblings_built = False
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+@@ -570,6 +609,211 @@
+             dtype=torch.int32,
+             device=self.device,
+         )
++        # Grouped-launch pointer tables, built on first use: the siblings'
++        # index buffers by kind, and their block tables by data pointers.
++        self._sibling_out_ptrs: dict[tuple[str, int], torch.Tensor] = {}
++        self._sibling_table_ptrs: dict[tuple[int, ...], torch.Tensor] = {}
++        self._index_views: dict[tuple[str, int], torch.Tensor] = {}
++
++    def _ensure_noncausal_buffer(self) -> torch.Tensor:
++        if self.decode_swa_indices_noncausal is None:
++            self.decode_swa_indices_noncausal = torch.zeros(
++                self._max_tokens,
++                1,
++                self.noncausal_index_width,
++                dtype=torch.int32,
++                device=self.device,
++            )
++        return self.decode_swa_indices_noncausal
++
++    def _index_view(self, kind: str, num_tokens: int) -> torch.Tensor:
++        """This builder's index buffer's first ``num_tokens`` rows. Decode row
++        counts repeat step after step (graph sizes), so their views are cached;
++        prefill counts vary, so those are sliced."""
++        if kind == "prefill":
++            return self.prefill_swa_indices[:num_tokens]
++        key = (kind, num_tokens)
++        view = self._index_views.get(key)
++        if view is None:
++            if len(self._index_views) >= 64:
++                self._index_views.clear()
++            buf = (
++                self.decode_swa_indices
++                if kind == "decode"
++                else self._ensure_noncausal_buffer()
++            )
++            view = self._index_views[key] = buf[:num_tokens]
++        return view
++
++    def _sibling_launch_tables(
++        self, kind: str
++    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
++        """Device pointer tables for one grouped launch over the siblings.
++
++        Returns (index-buffer pointers, block-table pointers, index-buffer row
++        stride, block-table row stride). ``kind`` is "decode", "noncausal" or
++        "prefill". Tables are cached; the block tables are the runner's
++        persistent buffers, so their pointers repeat every step.
++        """
++        assert self._siblings is not None
++        builders, block_tables = self._siblings
++        if kind == "decode":
++            bufs = [b.decode_swa_indices for b in builders]
++        elif kind == "noncausal":
++            bufs = [b._ensure_noncausal_buffer() for b in builders]
++        else:
++            bufs = [b.prefill_swa_indices for b in builders]
++        out_key = (kind, len(builders))
++        out_ptrs = self._sibling_out_ptrs.get(out_key)
++        if out_ptrs is None:
++            assert len({buf.stride(0) for buf in bufs}) == 1
++            out_ptrs = torch.tensor(
++                [buf.data_ptr() for buf in bufs], dtype=torch.uint64, device=self.device
++            )
++            self._sibling_out_ptrs[out_key] = out_ptrs
++        table_key = tuple(bt.data_ptr() for bt in block_tables)
++        table_ptrs = self._sibling_table_ptrs.get(table_key)
++        if table_ptrs is None:
++            assert len({bt.stride(0) for bt in block_tables}) == 1
++            table_ptrs = torch.tensor(
++                list(table_key), dtype=torch.uint64, device=self.device
++            )
++            self._sibling_table_ptrs[table_key] = table_ptrs
++        return out_ptrs, table_ptrs, bufs[0].stride(0), block_tables[0].stride(0)
++
++    def _launch_grouped(
++        self,
++        kind: str,
++        swa_lens: torch.Tensor,
++        index_width: int,
++        left_visible: torch.Tensor,
++        right_visible: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        seq_lens: torch.Tensor,
++        token_to_req_indices: torch.Tensor,
++        is_valid_token: torch.Tensor,
++        replay_start: torch.Tensor,
++        *,
++        num_tokens: int,
++        token_offset: int,
++        has_image: bool = False,
++    ) -> None:
++        """Window indices of every sibling group in one launch; the lengths
++        (block-table independent) are written once, into this builder's."""
++        out_ptrs, table_ptrs, out_stride, table_stride = self._sibling_launch_tables(
++            kind
++        )
++        _compute_swa_indices_grouped_kernel[(num_tokens, out_ptrs.shape[0])](
++            out_ptrs,
++            out_stride,
++            swa_lens,
++            self.window_size,
++            index_width,
++            left_visible,
++            right_visible,
++            query_start_loc,
++            seq_lens,
++            token_to_req_indices,
++            is_valid_token,
++            table_ptrs,
++            table_stride,
++            self.block_size,
++            replay_start,
++            token_offset,
++            HAS_IMAGE=has_image,
++            NONCAUSAL=kind == "noncausal",
++            TRITON_BLOCK_SIZE=min(1024, next_power_of_2(index_width)),
++        )
++
++    def build_siblings(
++        self,
++        common_attn_metadata: CommonAttentionMetadata,
++        block_tables: list[torch.Tensor],
++        slot_mappings: list[torch.Tensor],
++        builders: "list[DeepseekSparseSWAMetadataBuilder]",
++        for_cudagraph_capture: bool = False,
++        **build_kwargs: Any,
++    ) -> list[DeepseekSparseSWAMetadata]:
++        """Metadata for sibling KV cache groups, this builder's group first.
++
++        ``common_attn_metadata`` is this (first) group's; the other groups'
++        differ from it only in ``block_tables[i]`` and ``slot_mappings[i]``.
++        Everything a window layer reads that does not depend on the block
++        table (lengths, request map, validity, prefill plan, FlashInfer
++        lengths) is the first group's; the window indices, block table, slot
++        mapping and per-step caches are each group's own. Same buffers at
++        capture and at replay, so FULL graphs stay valid.
++        """
++        self._siblings = (builders, block_tables)
++        self._siblings_built = False
++        try:
++            if for_cudagraph_capture:
++                metadata = self.build_for_cudagraph_capture(common_attn_metadata)
++            else:
++                metadata = self.build(
++                    common_prefix_len=0,
++                    common_attn_metadata=common_attn_metadata,
++                    **build_kwargs,
++                )
++            grouped = self._siblings_built
++        finally:
++            self._siblings = None
++            self._siblings_built = False
++        if not grouped:
++            # A subclass built without the base build (no grouped launch).
++            out = [metadata]
++            for builder, block_table, slot_mapping in zip(
++                builders[1:], block_tables[1:], slot_mappings[1:]
++            ):
++                sibling_common = replace(
++                    common_attn_metadata,
++                    block_table_tensor=block_table,
++                    slot_mapping=slot_mapping,
++                )
++                if for_cudagraph_capture:
++                    out.append(builder.build_for_cudagraph_capture(sibling_common))
++                else:
++                    out.append(
++                        builder.build(
++                            common_prefix_len=0,
++                            common_attn_metadata=sibling_common,
++                            **build_kwargs,
++                        )
++                    )
++            return out
++
++        num_decode_tokens = metadata.num_decode_tokens
++        num_prefill_tokens = metadata.num_prefill_tokens
++        noncausal_decode = num_decode_tokens > 0 and not common_attn_metadata.causal
++        has_tile_sched = any(
++            getattr(metadata, name) is not None for name in _TILE_SCHED_FIELDS
++        )
++        base = metadata.__dict__
++        metadata_cls = type(metadata)
++        out = [metadata]
++        for builder, block_table, slot_mapping in zip(
++            builders[1:], block_tables[1:], slot_mappings[1:]
++        ):
++            sibling = object.__new__(metadata_cls)
++            fields = sibling.__dict__
++            fields.update(base)
++            fields["block_table"] = block_table
++            fields["slot_mapping"] = slot_mapping
++            fields["decode_swa_indices"] = builder._index_view(
++                "noncausal" if noncausal_decode else "decode", num_decode_tokens
++            )
++            fields["prefill_swa_indices"] = (
++                builder._index_view("prefill", num_prefill_tokens)
++                if num_prefill_tokens > 0
++                else None
++            )
++            fields["flashinfer_sparse_index_cache"] = {}
++            if has_tile_sched:
++                tile_sched = builder.build_tile_scheduler(num_decode_tokens)
++                for name, layer_type in _TILE_SCHED_FIELDS.items():
++                    fields[name] = tile_sched[layer_type]
++            out.append(sibling)
++        return out
+ 
+     def build(
+         self,
+@@ -628,28 +872,51 @@
+                     "Non-causal DeepseekV4 SWA is only supported for the DSpark "
+                     "speculation mode, but causal=False was set without DSpark."
+                 )
+-                if self.decode_swa_indices_noncausal is None:
+-                    self.decode_swa_indices_noncausal = torch.zeros(
+-                        self._max_tokens,
+-                        1,
+-                        self.noncausal_index_width,
+-                        dtype=torch.int32,
+-                        device=self.device,
+-                    )
+-                decode_swa_indices = self.decode_swa_indices_noncausal
++                decode_swa_indices = self._ensure_noncausal_buffer()
+                 # No replay_start: decode rows sit above the hit, so a
+                 # request's replayed window never reaches them.
+-                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+-                    decode_swa_indices,
++                if self._siblings is not None:
++                    self._launch_grouped(
++                        "noncausal",
++                        self.decode_swa_lens,
++                        self.noncausal_index_width,
++                        self.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                        self.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        replay_start,  # unused (NONCAUSAL)
++                        num_tokens=num_decode_tokens,
++                        token_offset=0,
++                    )
++                else:
++                    _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
++                        decode_swa_indices,
++                        self.decode_swa_lens,
++                        self.window_size,
++                        self.noncausal_index_width,
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        block_table,
++                        self.block_size,
++                        num_tokens=num_decode_tokens,
++                        token_offset=0,
++                    )
++            elif self._siblings is not None:
++                self._launch_grouped(
++                    "decode",
+                     self.decode_swa_lens,
+-                    self.window_size,
+-                    self.noncausal_index_width,
++                    decode_swa_indices.shape[-1],
++                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
+                     query_start_loc,
+                     seq_lens,
+                     token_to_req_indices,
+                     is_valid_token,
+-                    block_table,
+-                    self.block_size,
++                    replay_start,
+                     num_tokens=num_decode_tokens,
+                     token_offset=0,
+                 )
+@@ -701,24 +968,43 @@
+             has_image = prefill_left_visible is not None
+             prefill_swa_indices = self.prefill_swa_indices[:num_prefill_tokens]
+             prefill_swa_lens = self.prefill_swa_lens[:num_prefill_tokens]
+-            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+-                prefill_swa_indices,
+-                prefill_swa_lens,
+-                self.window_size,
+-                self.prefill_index_width,
+-                prefill_left_visible if has_image else prefill_swa_lens,
+-                prefill_right_visible if has_image else prefill_swa_lens,
+-                query_start_loc,
+-                seq_lens,
+-                token_to_req_indices,
+-                is_valid_token,
+-                block_table,
+-                self.block_size,
+-                replay_start,
+-                num_tokens=num_prefill_tokens,
+-                token_offset=num_decode_tokens,
+-                has_image=has_image,
+-            )
++            if self._siblings is not None:
++                self._launch_grouped(
++                    "prefill",
++                    prefill_swa_lens,
++                    self.prefill_index_width,
++                    prefill_left_visible if has_image else prefill_swa_lens,
++                    prefill_right_visible if has_image else prefill_swa_lens,
++                    query_start_loc,
++                    seq_lens,
++                    token_to_req_indices,
++                    is_valid_token,
++                    replay_start,
++                    num_tokens=num_prefill_tokens,
++                    token_offset=num_decode_tokens,
++                    has_image=has_image,
++                )
++            else:
++                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
++                    prefill_swa_indices,
++                    prefill_swa_lens,
++                    self.window_size,
++                    self.prefill_index_width,
++                    prefill_left_visible if has_image else prefill_swa_lens,
++                    prefill_right_visible if has_image else prefill_swa_lens,
++                    query_start_loc,
++                    seq_lens,
++                    token_to_req_indices,
++                    is_valid_token,
++                    block_table,
++                    self.block_size,
++                    replay_start,
++                    num_tokens=num_prefill_tokens,
++                    token_offset=num_decode_tokens,
++                    has_image=has_image,
++                )
++        if self._siblings is not None:
++            self._siblings_built = True
+ 
+         # Pre-compute DeepseekV4 prefill metadata shared across all attention layers.
+         deepseek_v4_fields = self._build_deepseek_v4_metadata(
+@@ -1088,6 +1374,115 @@
+         )
+ 
+ 
++@triton.jit
++def _load_int32_ptr(ptr_to_ptr):
++    return tl.cast(tl.load(ptr_to_ptr), tl.pointer_type(tl.int32))
++
++
++@triton.jit(
++    do_not_specialize=[
++        "swa_indices_stride",
++        "block_table_stride",
++        "token_offset",
++    ]
++)
++def _compute_swa_indices_grouped_kernel(
++    swa_indices_ptrs,  # [num_groups] uint64: each group's index buffer
++    swa_indices_stride,
++    swa_lens_ptr,  # the first group's; lengths do not depend on the group
++    window_size,
++    index_width,
++    left_visible_ptr,
++    right_visible_ptr,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    token_to_req_indices_ptr,
++    is_valid_token_ptr,
++    block_table_ptrs,  # [num_groups] uint64: each group's block table
++    block_table_stride,
++    block_size,
++    replay_start_ptr,
++    token_offset,
++    HAS_IMAGE: tl.constexpr,
++    NONCAUSAL: tl.constexpr,
++    TRITON_BLOCK_SIZE: tl.constexpr,
++):
++    """_compute_swa_indices_and_lens_kernel (NONCAUSAL=False) or the DSpark
++    non-causal kernel (NONCAUSAL=True), over a second grid axis of KV cache
++    groups that share everything but their block tables. Same positions, same
++    slot arithmetic; group g reads block_table_ptrs[g], writes
++    swa_indices_ptrs[g], and group 0 alone writes the lengths."""
++    pid = tl.program_id(0)
++    group = tl.program_id(1)
++    swa_indices_ptr = _load_int32_ptr(swa_indices_ptrs + group)
++    block_table_ptr = _load_int32_ptr(block_table_ptrs + group)
++    write_lens = group == 0
++    token_idx = pid + token_offset
++    is_valid = tl.load(is_valid_token_ptr + token_idx)
++    if not is_valid:
++        if write_lens:
++            tl.store(swa_lens_ptr + pid, 0)
++        # Clear the row so a padded token cannot gather through stale indices.
++        for i in range(0, index_width, TRITON_BLOCK_SIZE):
++            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++            tl.store(
++                swa_indices_ptr + pid * swa_indices_stride + offset,
++                -1,
++                mask=offset < index_width,
++            )
++        return
++
++    req_idx = tl.load(token_to_req_indices_ptr + token_idx)
++
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++
++    seq_len = tl.load(seq_lens_ptr + req_idx)
++    prefix_len = seq_len - query_len
++
++    if NONCAUSAL:
++        # Block-anchored window (shared by every token in the block) + full block.
++        start_pos = tl.maximum(prefix_len - window_size, 0)
++        end_pos = seq_len
++    else:
++        pos = prefix_len + token_idx - query_start
++        if HAS_IMAGE:
++            left = tl.load(left_visible_ptr + token_idx)
++            right = tl.load(right_visible_ptr + token_idx)
++        else:
++            left = 0
++            right = 0
++        left_add = tl.maximum(left - (window_size - 1), 0)
++        start_pos = tl.maximum(pos - (window_size - 1) - left_add, 0)
++        # SWA bounded replay: no window KV exists below the request's replay start.
++        start_pos = tl.maximum(start_pos, tl.load(replay_start_ptr + req_idx))
++        end_pos = pos + right + 1
++
++    swa_len = end_pos - start_pos
++    if write_lens:
++        tl.store(swa_lens_ptr + pid, swa_len)
++
++    for i in range(0, index_width, TRITON_BLOCK_SIZE):
++        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++
++        pos_offset = start_pos + offset
++        block_indices = pos_offset // block_size
++        block_numbers = tl.load(
++            block_table_ptr + req_idx * block_table_stride + block_indices,
++            mask=pos_offset < end_pos,
++        )
++        block_offsets = pos_offset % block_size
++        slot_ids = block_numbers * block_size + block_offsets
++
++        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
++        tl.store(
++            swa_indices_ptr + pid * swa_indices_stride + offset,
++            slot_ids,
++            mask=offset < index_width,
++        )
++
++
+ class ComputeSWAIndicesAndLensKernel(
+     VllmTritonJitKernel["ComputeSWAIndicesAndLensKernel.CompileKey"]
+ ):
+--- a/vllm/v1/worker/gpu/attn_utils.py
++++ b/vllm/v1/worker/gpu/attn_utils.py
+@@ -426,6 +426,59 @@
+     return slot_mappings_by_layer
+ 
+ 
++# Sibling KV cache groups, per attn_groups list (keyed by id, the list kept
++# alive with its plan): groups that hold one attention group each, with the
++# same backend, KV cache spec and builder class, whose builder builds them all
++# at once (supports_sibling_build). DeepSeek-V4.1's packed KV pool splits its
++# sliding-window caches into one group per layer; their metadata differs only
++# in the block table and slot mapping. Maps each family's first group to the
++# family, and lists the other members.
++_SIBLING_PLANS: dict[
++    int, tuple[list[list[AttentionGroup]], dict[int, list[int]], frozenset[int]]
++] = {}
++
++
++def _sibling_plan(
++    attn_groups: list[list[AttentionGroup]],
++) -> tuple[dict[int, list[int]], frozenset[int]]:
++    cached = _SIBLING_PLANS.get(id(attn_groups))
++    if cached is not None and cached[0] is attn_groups:
++        return cached[1], cached[2]
++    families: dict[Any, list[int]] = {}
++    for i, groups in enumerate(attn_groups):
++        if len(groups) != 1:
++            continue
++        group = groups[0]
++        builder = group.get_metadata_builder(0)
++        if not getattr(builder, "supports_sibling_build", False):
++            continue
++        key = (group.backend.full_cls_name(), group.kv_cache_spec, type(builder))
++        families.setdefault(key, []).append(i)
++    leaders = {f[0]: f for f in families.values() if len(f) > 1}
++    members = frozenset(i for f in leaders.values() for i in f[1:])
++    _SIBLING_PLANS[id(attn_groups)] = (attn_groups, leaders, members)
++    return leaders, members
++
++
++# Row views of the runner's persistent slot-mapping buffers, by (pointer,
++# shape, strides): the same views every step of a given token count. A cached
++# view keeps its storage alive, so a key never aliases a newer buffer; the
++# small cap bounds what a caller passing fresh buffers could keep alive.
++_SLOT_MAPPING_ROWS: dict[tuple, tuple[torch.Tensor, ...]] = {}
++
++
++def _slot_mapping_rows(slot_mappings: torch.Tensor) -> Sequence[torch.Tensor]:
++    if not isinstance(slot_mappings, torch.Tensor):
++        return slot_mappings
++    key = (slot_mappings.data_ptr(), slot_mappings.shape, slot_mappings.stride())
++    rows = _SLOT_MAPPING_ROWS.get(key)
++    if rows is None:
++        if len(_SLOT_MAPPING_ROWS) >= 16:
++            _SLOT_MAPPING_ROWS.clear()
++        rows = _SLOT_MAPPING_ROWS[key] = slot_mappings.unbind(0)
++    return rows
++
++
+ def build_attn_metadata(
+     attn_groups: list[list[AttentionGroup]],
+     num_reqs: int,
+@@ -469,8 +522,24 @@
+     # Also at capture, so FULL graphs share the batch-level buffers.
+     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
++    # Sibling groups share one build (see _sibling_plan). Per-group common
++    # kwargs from the model state would make them differ, so they opt out.
++    if model_specific_attn_metadata is None or (
++        type(model_specific_attn_metadata).get_extra_common_attn_kwargs
++        is ModelSpecificAttnMetadata.get_extra_common_attn_kwargs
++    ):
++        sibling_leaders, sibling_members = _sibling_plan(attn_groups)
++    else:
++        sibling_leaders, sibling_members = {}, frozenset()
++    sibling_metadata: dict[int, Any] = {}
++    slot_mapping_rows: Sequence[torch.Tensor] | None = None
+     for i in range(num_kv_cache_groups):
+         if not attn_groups[i]:
++            continue
++        if i in sibling_members and i in sibling_metadata:
++            metadata = sibling_metadata.pop(i)
++            for layer_name in attn_groups[i][0].layer_names:
++                attn_metadata[layer_name] = metadata
+             continue
+         block_table = block_tables[i]
+         slot_mapping = slot_mappings[i]
+@@ -517,6 +586,41 @@
+             _token_to_req_indices_cache=token_to_req_indices,
+             **common_attn_metadata_extra_kwargs,
+         )
++
++        family = sibling_leaders.get(i)
++        if family is not None and (
++            isinstance(causal, (bool, torch.Tensor))
++            or all(causal.get(j, True) == group_causal for j in family)
++        ):
++            attn_group = attn_groups[i][0]
++            attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
++            attn_metadata_extra_kwargs = (
++                model_specific_attn_metadata.get_extra_attn_kwargs(
++                    attn_metadata_builder, num_reqs
++                )
++                if model_specific_attn_metadata is not None
++                and not for_cudagraph_capture
++                else {}
++            )
++            if slot_mapping_rows is None:
++                slot_mapping_rows = _slot_mapping_rows(slot_mappings)
++            family_metadata = attn_metadata_builder.build_siblings(
++                common_attn_metadata,
++                [block_tables[j] for j in family],
++                [slot_mapping_rows[j] for j in family],
++                [
++                    attn_groups[j][0].get_metadata_builder(ubatch_idx)
++                    for j in family
++                ],
++                for_cudagraph_capture=for_cudagraph_capture,
++                **attn_metadata_extra_kwargs,
++            )
++            for j, metadata in zip(family[1:], family_metadata[1:]):
++                sibling_metadata[j] = metadata
++            for layer_name in attn_group.layer_names:
++                attn_metadata[layer_name] = family_metadata[0]
++            token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
++            continue
+ 
+         for attn_group in attn_groups[i]:
+             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1032,6 +1032,15 @@
+         # compilations that would cause latency spikes during inference.
+         self._maybe_activate_jit_monitor()
+ 
++        # Return unused host loading and warmup allocations on unified memory.
++        if self.use_v2_model_runner:
++            import ctypes
++            import gc
++
++            gc.collect()
++            released = ctypes.CDLL(None).malloc_trim(0)
++            logger.info("Warmup host heap trim: released=%s", bool(released))
++
+         # Freeze the worker heap so the GC won't scan static objects
+         # (model weights, KV caches, CUDA graphs) during inference.
+         freeze_gc_heap()

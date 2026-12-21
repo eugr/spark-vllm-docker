@@ -1,0 +1,78 @@
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -9,9 +9,9 @@
+ from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+ 
+ from .deepseek_v41_encoding import (
+-    IMAGE_PLACEHOLDER,
+     REASONING_EFFORT_MAPPINGS,
+     encode_messages,
++    tokenize_prompt,
+ )
+ from .hf import HfTokenizer, get_cached_tokenizer
+ from .protocol import TokenizerLike
+@@ -25,6 +25,8 @@
+         role = message.get("role")
+         if role not in ("system", "developer", "user", "assistant", "tool"):
+             raise ValueError(f"Invalid role: {role}")
++        if role == "developer":
++            message["role"] = "system"
+         if "reasoning" in message:
+             message["reasoning_content"] = message["reasoning"]
+         content = message.get("content")
+@@ -33,15 +35,17 @@
+             for block in content:
+                 part_type = block.get("type")
+                 if part_type in ("text", "input_text", "output_text"):
+-                    parts.append(block.get("text", ""))
++                    parts.append({"type": "text", "text": block.get("text", "")})
+                 elif part_type in ("image_url", "input_image", "image_pil"):
+-                    parts.append(IMAGE_PLACEHOLDER)
++                    # The renderer already decoded the media. Preserve a real image
++                    # block so only the reference encoder can mark its sentinel.
++                    parts.append({"type": "image", "source": "renderer"})
+                 else:
+                     raise ValueError(
+                         "DeepSeek V4.1 supports text and image content only; "
+                         f"got {part_type!r}"
+                     )
+-            message["content"] = "\n\n".join(parts)
++            message["content"] = parts
+     return result
+ 
+ 
+@@ -74,7 +78,7 @@
+             if effort == "none":
+                 thinking = False
+                 effort = None
+-            if effort is None:
++            if effort is None or effort == "xhigh":
+                 effort = "high"
+             if not (
+                 (type(effort) is int and 1 <= effort <= 100)
+@@ -91,14 +95,17 @@
+                 drop_thinking=kwargs.get("drop_thinking", True),
+                 reasoning_effort=effort,
+             )
+-            if kwargs.get("tokenize", True):
+-                tokenizer_kwargs = {
+-                    key: kwargs[key]
+-                    for key in ("truncation", "max_length")
+-                    if key in kwargs
+-                }
+-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+-            return prompt
++            # Both DeepseekV4Renderer entry points accept token IDs. Never let a
++            # chat request send the rendered string back through generic encoding.
++            if not kwargs.get("tokenize", True) and "conversation" not in kwargs:
++                return prompt
++            ids = tokenize_prompt(prompt, self)
++            if kwargs.get("truncation") and (limit := kwargs.get("max_length")) is not None:
++                if not isinstance(limit, int) or limit < 0:
++                    raise ValueError("max_length must be a non-negative integer")
++                if len(ids) > limit:
++                    ids = ids[len(ids) - limit:] if self.truncation_side == "left" else ids[:limit]
++            return ids
+ 
+         def num_special_tokens_to_add(self) -> int:
+             return len(self.encode(""))

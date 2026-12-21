@@ -1,0 +1,336 @@
+--- a/vllm_exl3_moe/tf_prompt.py
++++ b/vllm_exl3_moe/tf_prompt.py
+@@ -12,7 +12,7 @@
+ spent +0.58 s in the routed experts and +0.67 s in casts and copies, and led on communication and mHC.
+ 
+ The tables are built once per layer from the bank's own tensors (trellis pointers and the down's sign vectors in
+-place; gate's and up's sign vectors copied out of the bank's interleaved layout: ~10 MB a layer). One scratch per device is shared by all layers (calls run in order on one stream).
++place; gate/up sign-vector views retain the bank interleaved row stride). One scratch per device is shared by all layers (calls run in order on one stream).
+ """
+ from __future__ import annotations
+ 
+@@ -21,6 +21,7 @@
+ import torch
+ 
+ from . import tf_experts as T
++import spark_pfx
+ 
+ ENABLED = os.environ.get("VLLM_EXL3_MOE_TF_PROMPT", "0") == "1"
+ MIN_ROWS = T.EXACT_ROWS          # below it the decode paths serve the rows (no host read per layer)
+@@ -36,7 +37,7 @@
+ def tables(bank, mcg: bool, mul1: bool) -> T.Exl3RoutedExperts:
+     """TensorFold's per-layer tables over the bank's tensors, in physical slot order. Its prepare() would stack every
+     sign vector into a fresh [E, n] copy; the down's are already contiguous [E, n] in the bank (w2_suh, w2_svh) and are
+-    used in place, so only gate's and up's (interleaved [E, 2, n] in the bank) are copied: ~10 MB a layer, not ~14."""
++    used in place; gate/up retain their interleaved row strides, avoiding four additional table copies."""
+     ex = _tables.get(id(bank))
+     if ex is None:
+         t, E = bank.t, bank.num_experts
+@@ -57,8 +58,8 @@
+         tb = torch.tensor([(D * I // 256) * (gks[e] + uks[e] + dks[e]) * 16 for e in range(E)], dtype=torch.int64)
+         s13, v13 = t["w13_suh"], t["w13_svh"]
+         ex = T.Exl3RoutedExperts(
+-            gp, up_, dp, gk, uk, dk, s13[:, 0].contiguous(), s13[:, 1].contiguous(), v13[:, 0].contiguous(),
+-            v13[:, 1].contiguous(), t["w2_suh"], t["w2_svh"], E, D, I, _codebook(mcg, mul1),
++            gp, up_, dp, gk, uk, dk, s13[:, 0], s13[:, 1], v13[:, 0],
++            v13[:, 1], t["w2_suh"], t["w2_svh"], E, D, I, _codebook(mcg, mul1),
+             (min(gks + uks), max(gks + uks)), (min(dks), max(dks)), tb, gw + uw + dw,
+             all(w.data_ptr() % 16 == 0 for w in gw + uw + dw))
+         _tables[id(bank)] = ex
+@@ -66,11 +67,11 @@
+ 
+ 
+ def scratch(ex: T.Exl3RoutedExperts, rows: int, slots: int, device: torch.device) -> T.Scratch:
+-    """The device's prompt scratch for at least ``rows`` rows (grown in steps of 2,048 rows)."""
++    """The device's prompt scratch for at least ``rows`` rows (grown in whole 128-row member groups)."""
+     key = (str(device), slots, ex.dims, ex.width, ex.count)
+     s = _scratch.get(key)
+     if s is None or s.rows < rows:
+-        s = T.Scratch(ex, -(-rows // 2048) * 2048, slots, device=device, prompt=True)
++        s = T.Scratch(ex, -(-rows // 128) * 128, slots, device=device, prompt=True)
+         _scratch[key] = s
+     return s
+ 
+@@ -85,5 +86,12 @@
+     wts = topk_weights.float().contiguous()
+     s = scratch(ex, m, k, x.device)
+     xb = x if x.is_contiguous() else x.contiguous()
++    if spark_pfx.usable(xb, ex, m):
++        return spark_pfx.routed(xb, pick, wts, ex, s, m, float(act_limit) if act_limit else float("inf"))
++    spark_pfx.OBSERVED["fallback_calls"] += 1
+     return T.routed(xb, pick, wts, ex, s, None, m, limit=float(act_limit) if act_limit else float("inf"),
+-                    act_mode=T.ACT_F32, group=True, prompt=True)
++                    act_mode=T.ACT_F32, group=True, prompt=True,
++                    # Both tested bit-rate mixes favored 16-row member groups
++                    # through 1024 rows. Above that, retain the MMA path.
++                    kernel="rows" if m <= 1024 else None,
++                    prompt_group=1 if m <= 1024 else None)
+--- a/vllm_exl3_moe/tf_experts.py
++++ b/vllm_exl3_moe/tf_experts.py
+@@ -270,11 +270,10 @@
+         self.xg = None if prompt else torch.zeros((P, D), dtype=torch.float16, device=device)
+         self.xu = None if prompt else torch.zeros((P, D), dtype=torch.float16, device=device)
+         self.xd = torch.zeros((P, I), dtype=torch.float16, device=device)
+-        # gate and up write 2 * splits * P * I partials, down splits * P * D. Prompt chunks' grouped launches fold the
+-        # splits (gate / up: one sum each; mma3's bf16 down outputs after them), so a prompt scratch starts at that
+-        # size and routed() grows it for a call that needs the splits (TF_EXL3_PROMPT_TILES=0, shapes the tiles do not
+-        # divide): 528 -> 294 MB at 2048 rows of a TP2 DeepSeek-V4.1 rank
+-        zrow = prompt_z(D, I) if prompt else max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D)
++        # The large prompt kernel reuses the rotated gate buffer for down outputs. Only the
++        # fallback needs fp32 partials: routed() sizes them from the actual call, not the
++        # largest chunk ever seen. Decode still allocates its full scratch before capture.
++        zrow = 0 if prompt else max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D)
+         self.z = torch.zeros((zrow * P,), dtype=torch.float32, device=device)
+         self.prompt = prompt
+         self.y = None if prompt else torch.zeros((P, D), dtype=torch.float32, device=device)
+@@ -308,7 +307,7 @@
+            out: torch.Tensor | None, R: int, limit: float = math.inf, act_mode: int = ACT_F32,
+            group: bool = True, prompt: bool | None = None, add: torch.Tensor | None = None,
+            kernel: str | None = None, decode: str | None = None,
+-           before_down: torch.cuda.Event | None = None) -> torch.Tensor:
++           before_down: torch.cuda.Event | None = None, prompt_group: int | None = None) -> torch.Tensor:
+     """Routed experts of R rows (picks >= E skipped): Y per slot, or ``out`` = the wts-weighted sum when ``wts`` (plus
+     ``add`` [R, D] fp32 added last, in the same launch, when given).
+ 
+@@ -323,6 +322,9 @@
+     waits just before its down launch, every other path before its first launch.
+     """
+ 
++    prompt_tiles = PROMPT_TILES if prompt_group is None else {
++        name: (tile[0], tile[1], prompt_group) for name, tile in PROMPT_TILES.items()
++    }
+     ext = _ext()
+     D, I, E = ex.dims, ex.width, ex.count
+     slots = s.slots
+@@ -331,6 +333,13 @@
+         raise ValueError(f"{R} rows but the scratch holds {s.rows}")
+     ids, members = s.window(R)
+     chunk = group and R >= EXACT_ROWS
++    strided_signs = any(not t.is_contiguous() for t in (ex.suh_g, ex.suh_u, ex.svh_g, ex.svh_u))
++    if strided_signs and not (chunk and getattr(s, "prompt", False)):
++        raise ValueError("Strided sign tables require the prompt path")
++    sign_ext = ext
++    if strided_signs:
++        from spark_sign_views import extension
++        sign_ext = extension()
+     mode = DECODE if decode is None else decode
+     if (mode == "fused" and group and not chunk and getattr(ex, "aligned16", False)
+             and getattr(s, "cnt_gu", None) is not None and s.y is not None
+@@ -340,7 +349,7 @@
+     if before_down is not None:
+         torch.cuda.current_stream().wait_event(before_down)
+     fast = chunk and (PROMPT if prompt is None else prompt) and all(
+-        n % (16 * t[0]) == 0 for n, t in ((I, PROMPT_TILES["gateup"]), (D, PROMPT_TILES["down"])))
++        n % (16 * t[0]) == 0 for n, t in ((I, prompt_tiles["gateup"]), (D, prompt_tiles["down"])))
+     if fast:
+         # a prompt chunk: experts' member counts on the device, the busiest one read back once to size the member
+         # groups, then each used expert lists its members (the grouping of any number of rows, in parallel)
+@@ -348,7 +357,7 @@
+         # the member lists' stride: the busiest expert's count read back, or (work lists: no program walks past an
+         # expert's groups) R itself, no host read; a chunk's shared expert has all R rows, so the stride is the same
+         busiest = R if GROUP_LIST else int(s.counts.max())
+-        tile = 16 * max(PROMPT_TILES["gateup"][2], PROMPT_TILES["down"][2])
++        tile = 16 * max(prompt_tiles["gateup"][2], prompt_tiles["down"][2])
+         members = s.members_buf[:ids.shape[0] * max(tile, -(-busiest // tile) * tile)].view(ids.shape[0], -1)
+         ext.group_place(pick, s.counts, ids, s.count, members, R, slots, E)
+     elif chunk:
+@@ -365,11 +374,13 @@
+             max(ex.k2_gu[1], ex.k2_d[1]) <= 10)
+     mma3 = (mma2 and kern == "mma3" and x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.stride(0) % 4 == 0
+             and ex.k2_gu[1] <= 8)
++    if strided_signs and mma3:
++        raise ValueError("mma3 sign-table strides are not implemented")
+     if not mma3:                     # mma3 rotates gate/up's rows from x inside its programs
+         if s.xg is None:
+             s.xg = torch.zeros((s.rows * slots, D), dtype=torch.float16, device=x.device)
+             s.xu = torch.zeros((s.rows * slots, D), dtype=torch.float16, device=x.device)
+-        ext.rot_in(x, x.stride(0), pick, ex.suh_g, ex.suh_u, s.xg, s.xu, R, D, slots, E)
++        sign_ext.rot_in(x, x.stride(0), pick, ex.suh_g, ex.suh_u, s.xg, s.xu, R, D, slots, E)
+     nt, w, sk, pf = s.cfg_gu
+     # mma per projection: a down whose K chains do not split into MMA_KB steps (a TP2 DeepSeek-V4.1 rank: I = 1152)
+     # still lets gate/up take the mma kernel
+@@ -380,8 +391,8 @@
+     if fast and GROUP_LIST and not (mma2 or mma3):
+         # the work lists of the gate / up and the down launches (64-row blocks for the mma kernel, the rows kernel's
+         # member groups): one launch on the device, each list as long as the shape allows (no host read)
+-        rows_gu = 64 if mma else 16 * PROMPT_TILES["gateup"][2]
+-        rows_d = 64 if mma_d else 16 * PROMPT_TILES["down"][2]
++        rows_gu = 64 if mma else 16 * prompt_tiles["gateup"][2]
++        rows_d = 64 if mma_d else 16 * prompt_tiles["down"][2]
+         maxu = ids.shape[0]
+         work_gu = torch.empty((_list_len(P, maxu, rows_gu), 2), dtype=torch.int32, device=x.device)
+         work_d = (work_gu if rows_d == rows_gu else
+@@ -409,14 +420,14 @@
+                         P, sk, slots, ex.cb, w, ex.k2_gu[0], ex.k2_gu[1], 1 | _mma_steps() << 1, work_gu)
+     elif fast:
+         # one program runs the K splits in order and writes their sum from 0, as the epilogue would add them
+-        pnt, ppf, pg = PROMPT_TILES["gateup"]
++        pnt, ppf, pg = prompt_tiles["gateup"]
+         ext.grouped_rows(s.xg, s.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, ids, s.count, members, s.z, 2, D,
+                          I, P, sk, slots, ex.cb, pnt, w, ppf, pg, ex.k2_gu[0], ex.k2_gu[1], 1, work_gu)
+     else:
+         cp = DECODE_STAGES if (mode != "old" and ex.aligned16 and nt == 8 and w == 4) else 0
+         ext.grouped(s.xg, s.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, ids, s.count, members, s.z, 2, D, I,
+                     P, sk, slots, ex.cb, nt, w, cp or pf, ex.k2_gu[0], ex.k2_gu[1], int(cp > 0))
+-    ext.gateup_epilogue(s.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, s.xd, R, P, I, 1 if fast else sk, slots, E,
++    sign_ext.gateup_epilogue(s.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, s.xd, R, P, I, 1 if fast else sk, slots, E,
+                         float(limit), act_mode)
+     nt, w, sk, pf = s.cfg_d
+     dsk = sk                          # the down partials' splits as down_combine reads them
+@@ -440,7 +451,7 @@
+                         I, D, P, sk, slots, ex.cb, w, ex.k2_d[0], ex.k2_d[1], int(sk > 1) | _mma_steps() << 1, work_d)
+         dsk = 1
+     elif fast:
+-        pnt, ppf, pg = PROMPT_TILES["down"]
++        pnt, ppf, pg = prompt_tiles["down"]
+         ext.grouped_rows(s.xd, s.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, ids, s.count, members, s.z, 1,
+                          I, D, P, sk, slots, ex.cb, pnt, w, ppf, pg, ex.k2_d[0], ex.k2_d[1], 0, work_d)
+     else:
+--- a/vllm_exl3_moe/dense.py
++++ b/vllm_exl3_moe/dense.py
+@@ -26,6 +26,7 @@
+ import re
+ from dataclasses import dataclass
+ 
++import spark_dense
+ import torch
+ from torch.nn import Parameter
+ 
+@@ -43,7 +44,7 @@
+ # the multi-matrix modules (fused wq_a + wkv, the shared expert's gate + up, wo_a's head groups) and, since the kernel
+ # streams weights with TMA bulk copies, the single matrices too (wq_b, wo_b, the shared down: 1.13-1.31x exllamav3 at
+ # m=4-6, tests/tune_mrow.py). Prefill sizes stay on exllamav3.
+-MROW_MAX_ROWS = 16
++MROW_MAX_ROWS = 64                  # Oct 29: verify of 4 / 8 users (24 / 48 rows) on exl3_mrow, not exllamav3
+ 
+ 
+ # L2 prefetch points (l2pf.py) that follow a dense module's launch at decode sizes.
+@@ -293,6 +294,8 @@
+                     if x2.stride(1) != 1 or x2.data_ptr() % 16:  # the kernel reads 4-element vectors, row-major
+                         x2 = x2.contiguous().clone()
+                     return mrow(x2, y).view(t, g_loc, out_f)
++                if spark_dense.usable(o_rot, t, lins):
++                    return spark_dense.grouped(lins, o_rot)
+                 xs = o_rot.to(torch.float16)
+                 return torch.stack([g_lin.forward(xs[:, i].contiguous(), {}, out_dtype=torch.float32)
+                                     for i, g_lin in enumerate(lins)], 1).to(o_rot.dtype)
+@@ -332,7 +335,9 @@
+         if any(t.shape[0] % 8 or t.shape[1] % 8 for t, _, _, _, _ in parts):   # k and n must be multiples of 128
+             return None
+         from .mrow import MrowGroup
+-        g = MrowGroup([(t.contiguous(), su.contiguous(), sv.contiguous(), xc, oc) for t, su, sv, xc, oc in parts], self.k)
++        # scratch set 1: the shared expert, which vLLM runs on its aux stream next to the routed experts
++        g = MrowGroup([(t.contiguous(), su.contiguous(), sv.contiguous(), xc, oc) for t, su, sv, xc, oc in parts],
++                      self.k, stream=int(self.module.startswith("ffn.shared_experts.")))
+         logger.debug_once("EXL3 dense: %s runs as one exl3_mrow launch at <= %d rows", self.module, MROW_MAX_ROWS)
+         return g
+ 
+@@ -351,6 +356,9 @@
+             if self.prefetch and self.module in _L2PF_AFTER:
+                 l2pf.point(_L2PF_AFTER[self.module], self.layer_idx, rows)
+             return y if bias is None else y + bias
++        if self.module != "main_proj" and spark_dense.usable(x, rows, layer._exl3):
++            y = spark_dense.forward(layer._exl3, x)
++            return y if bias is None else y + bias
+         xs = x.reshape(-1, x.shape[-1])
+         sc = None
+         if self.module == "main_proj":
+--- a/vllm/models/deepseek_v41/nvidia/model_state.py
++++ b/vllm/models/deepseek_v41/nvidia/model_state.py
+@@ -12,6 +12,11 @@
+ from vllm.distributed.parallel_state import get_dp_group
+ from vllm.forward_context import DPMetadata, create_forward_context
+ from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
++
++# Non-final prefill chunks run the decoder replay layers on one row instead of the
++# window (SPARK_SKIP_NONFINAL_REPLAY=0 restores the window): GB10, a 3,068-row
++# chunk's 19 replay layers on 128 rows took ~175 ms of a ~1.25 s step.
++SKIP_NONFINAL_REPLAY = __import__("os").environ.get("SPARK_SKIP_NONFINAL_REPLAY", "1") == "1"
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+@@ -121,7 +126,9 @@
+     # A trimmed request holds no replay-layer window KV below its kept rows.
+     kv_start = tl.load(replay_start_ptr + req)
+     if kept_end - kept_begin < end - begin:
+-        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - window)
++        # (the first kept row: a window for a trimming chunk, one row for a
++        # non-final chunk whose replay rows are not read)
++        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - (kept_end - kept_begin))
+     tl.store(kept_kv_start_ptr + req, kv_start)
+ 
+     first_row = end - (kept_end - kept_begin)
+@@ -422,11 +429,18 @@
+ 
+         num_reqs = input_batch.num_reqs
+         query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+-        kept_lens = np.where(
+-            self._keeps_rows_np[input_batch.idx_mapping_np[:num_reqs]],
+-            query_lens,
+-            np.minimum(query_lens, layers.window),
+-        )
++        keeps = self._keeps_rows_np[input_batch.idx_mapping_np[:num_reqs]]
++        kept_lens = np.where(keeps, query_lens, np.minimum(query_lens, layers.window))
++        if SKIP_NONFINAL_REPLAY:
++            # A prefill chunk with at least a window of prompt after it: no later
++            # step reads its replay layers' window KV (the next trimming chunk's
++            # rows start their window KV inside themselves, and decodes read only
++            # the prompt's last window), and its rows are not sampled. One row
++            # keeps the replay batch nonempty; its outputs are never read.
++            after = (input_batch.prefill_len_np[:num_reqs]
++                     - input_batch.num_computed_prefill_tokens_np[:num_reqs] - query_lens)
++            nonfinal = input_batch.is_prefilling_np[:num_reqs] & ~keeps & (after >= layers.window)
++            kept_lens = np.where(nonfinal, np.minimum(kept_lens, 1), kept_lens)
+         # Dummy batches (captures, an idle DP rank's) are not prefills: they
+         # keep their rows unless a rank trims.
+         trims = bool(
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -78,6 +78,18 @@
+             f"DCP sparse-indexer merge requires index_topk in (512, 1024, 2048); "
+             f"got {k}."
+         )
++
++
++# The row top-k kernels return the right set of indices in an order that varies run to run; the sparse attention
++# then sums in that order, so fp rounding (and later greedy tokens) drifted between identical requests. Sorting
++# each row (padding -1 last) fixes the order. SPARK_SORTED_TOPK=0 keeps the kernel's order.
++SORTED_TOPK = __import__("os").environ.get("SPARK_SORTED_TOPK", "1") == "1"
++
++
++def _sort_topk_rows(idx: torch.Tensor) -> None:
++    big = torch.iinfo(idx.dtype).max
++    key = torch.where(idx < 0, torch.full_like(idx, big), idx).sort(dim=-1).values
++    idx.copy_(torch.where(key == big, torch.full_like(key, -1), key))
+ 
+ 
+ def _merge_dcp_topk_global(
+@@ -626,6 +638,8 @@
+                     logits.stride(1),
+                     topk_tokens,
+                 )
++                if SORTED_TOPK:
++                    _sort_topk_rows(topk_indices[:num_rows])
+ 
+             if deinterleave_idx is None:
+                 # Under the PCP path the top-k already ran over the whole
+@@ -639,6 +653,10 @@
+                     cp_kv_cache_interleave_size,
+                     row_starts=chunk.cu_seqlen_ks,
+                 )
++            # Release this chunk's [rows, context] fp32 logits before the next chunk allocates its own: with a plain
++            # reassignment the old buffer stays referenced until the next fp8_fp4_mqa_logits returns, so two were
++            # resident at once (2 x ~0.5 GiB per step at 128K context).
++            del logits
+ 
+     if has_decode:
+         decode_metadata = attn_metadata_narrowed.decode
+@@ -778,6 +796,8 @@
+             topk_tokens,
+             attn_metadata_narrowed.max_seq_len,
+         )
++        if SORTED_TOPK:
++            _sort_topk_rows(topk_indices)
+ 
+         if decode_metadata.global_seq_lens is not None:
+             _merge_dcp_topk_global(

@@ -1,0 +1,378 @@
+--- a/vllm_exl3_moe/csrc/exl3_rdma.cu
++++ b/vllm_exl3_moe/csrc/exl3_rdma.cu
+@@ -200,6 +200,157 @@
+ #pragma unroll
+         for (int e = 0; e < 4; ++e) o[e] = __floats2bfloat162_rn(acc[2 * e], acc[2 * e + 1]);
+         out[i] = r;
++    }
++}
++
++constexpr int PC_HC = 4;
++
++// mHC boundary after a TP all-reduce (rdma.py post_collapse): sum_kernel's wait and rank-order bf16 sum, then
++// vllm_exl3_moe.mhc's post + carried-pre collapse + RMSNorm (csrc/exl3_mhc.cu, same arithmetic) in one launch, so the
++// reduced sublayer output never goes through memory and a kernel boundary goes away. One block a token (640 threads,
++// 8 columns a thread, H = 5120) keeps the row in registers: no partial-sum scratch, grid counter or second pass. The
++// sum of squares is added in post_collapse_kernel's order (each 4-column group sequentially, a 32-group butterfly as a
++// warp's lane 0 sees it, the two halves of a 256-column chunk, then the chunks in order): bit-identical to sum_kernel
++// followed by post_collapse_kernel (fusion/arpc/test_arpc.py).
++constexpr int PC_TOK_THREADS = 640;             // 5120 / 8
++constexpr int PC_TOK_COLS = 8;
++
++__global__ void __launch_bounds__(PC_TOK_THREADS) sum_post_collapse_tok_kernel(
++    const __nv_bfloat16* __restrict__ own, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank,
++    int world, int slots, uint64_t max_bytes, const uint64_t* abort_word, const uint64_t* rflags, int nd,
++    const __nv_bfloat16* __restrict__ residual, const float* __restrict__ comb, const float* __restrict__ post,
++    const float* __restrict__ pre, const __nv_bfloat16* __restrict__ norm_w, __nv_bfloat16* __restrict__ residual_out,
++    __nv_bfloat16* __restrict__ layer_input, int H, float eps) {
++    const int t = blockIdx.x;
++    const int c0 = threadIdx.x * PC_TOK_COLS;
++    __shared__ float sq4[PC_TOK_THREADS * 2];       // one per 4-column group (post_collapse_kernel's threads)
++    __shared__ float warp_sum[PC_TOK_THREADS * 2 / 32];
++    __shared__ float s_scale;
++    const uint64_t q = *seq;
++    const int slot = (int)(q % slots);
++    float cm[PC_HC][PC_HC], pm[PC_HC], qm[PC_HC];
++#pragma unroll
++    for (int i = 0; i < PC_HC; ++i) {
++        pm[i] = post[t * PC_HC + i];
++        qm[i] = pre[t * PC_HC + i];
++#pragma unroll
++        for (int o = 0; o < PC_HC; ++o) cm[i][o] = comb[(t * PC_HC + i) * PC_HC + o];
++    }
++    const bool live = c0 < H;
++    const size_t e0 = (size_t)t * H + c0;
++    float rv[PC_HC][PC_TOK_COLS];
++    if (live) {
++#pragma unroll
++        for (int i = 0; i < PC_HC; ++i) {
++            const uint4 ra = *reinterpret_cast<const uint4*>(residual + ((size_t)t * PC_HC + i) * H + c0);
++            const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&ra);
++#pragma unroll
++            for (int e = 0; e < 4; ++e) { rv[i][2 * e] = __low2float(rp[e]); rv[i][2 * e + 1] = __high2float(rp[e]); }
++        }
++    }
++    if (world > 1) {
++        if (rflags == nullptr) {
++            if (threadIdx.x < world && threadIdx.x != rank)
++                for (uint32_t i = 1; load_sys(flags + (size_t)slot * world + threadIdx.x) < q; ++i)
++                    if ((i & 1023) == 0 && load_sys(abort_word)) break;
++        } else if (threadIdx.x < world * nd && (int)threadIdx.x / nd != rank) {
++            const uint64_t* f = rflags + ((size_t)slot * world + threadIdx.x / nd) * nd + threadIdx.x % nd;
++            for (uint32_t i = 1; load_sys(f) < q; ++i)
++                if ((i & 1023) == 0 && load_sys(abort_word)) break;
++        }
++        __syncthreads();
++    }
++    __nv_bfloat16 rb[PC_TOK_COLS];
++    float sqa = 0.f, sqb = 0.f;
++    if (live) {
++        float acc[PC_TOK_COLS];
++#pragma unroll
++        for (int j = 0; j < PC_TOK_COLS; ++j) acc[j] = 0.f;
++        for (int p = 0; p < world; ++p) {
++            uint4 v;
++            if (p == rank) {
++                v = *reinterpret_cast<const uint4*>(own + e0);
++            } else {
++                const __nv_bfloat16* in =
++                    reinterpret_cast<const __nv_bfloat16*>(recv_ring + ((size_t)slot * world + p) * max_bytes);
++                v = __ldcv(reinterpret_cast<const uint4*>(in + e0));
++            }
++            const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&v);
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const float2 f = __bfloat1622float2(h2[e]);
++                acc[2 * e] += f.x;
++                acc[2 * e + 1] += f.y;
++            }
++        }
++        float xv[PC_TOK_COLS];
++#pragma unroll
++        for (int e = 0; e < 4; ++e) {
++            const __nv_bfloat162 r = __floats2bfloat162_rn(acc[2 * e], acc[2 * e + 1]);
++            xv[2 * e] = __low2float(r);
++            xv[2 * e + 1] = __high2float(r);
++        }
++        float col[PC_TOK_COLS];
++#pragma unroll
++        for (int j = 0; j < PC_TOK_COLS; ++j) col[j] = 0.f;
++#pragma unroll
++        for (int o = 0; o < PC_HC; ++o) {
++            __nv_bfloat16 ob[PC_TOK_COLS];
++#pragma unroll
++            for (int j = 0; j < PC_TOK_COLS; ++j) {
++                float v = pm[o] * xv[j];
++#pragma unroll
++                for (int i = 0; i < PC_HC; ++i) v += cm[i][o] * rv[i][j];
++                ob[j] = __float2bfloat16_rn(v);
++                col[j] += qm[o] * __bfloat162float(ob[j]);
++            }
++            uint4 w;
++            __nv_bfloat162* wp = reinterpret_cast<__nv_bfloat162*>(&w);
++#pragma unroll
++            for (int e = 0; e < 4; ++e) wp[e] = __halves2bfloat162(ob[2 * e], ob[2 * e + 1]);
++            *reinterpret_cast<uint4*>(residual_out + ((size_t)t * PC_HC + o) * H + c0) = w;
++        }
++#pragma unroll
++        for (int j = 0; j < PC_TOK_COLS; ++j) {
++            rb[j] = __float2bfloat16_rn(col[j]);
++            const float r = __bfloat162float(rb[j]);
++            if (j < 4) sqa += r * r; else sqb += r * r;
++        }
++    }
++    sq4[2 * threadIdx.x] = sqa;
++    sq4[2 * threadIdx.x + 1] = sqb;
++    __syncthreads();
++    const int groups = (H / 4 + 31) / 32;          // 32 four-column groups = one warp of post_collapse_kernel
++    if ((int)threadIdx.x < groups) {
++        float e[32];
++#pragma unroll
++        for (int i = 0; i < 32; ++i) e[i] = sq4[threadIdx.x * 32 + i];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1)
++#pragma unroll
++            for (int i = 0; i < off; ++i) e[i] = e[i] + e[i + off];
++        warp_sum[threadIdx.x] = e[0];
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float tot = 0.f;
++        for (int k = 0; k < groups / 2; ++k) tot += warp_sum[2 * k] + warp_sum[2 * k + 1];
++        s_scale = rsqrtf(tot / (float)H + eps);
++    }
++    __syncthreads();
++    if (live) {
++        const float scale = s_scale;
++        const uint4 wa = *reinterpret_cast<const uint4*>(norm_w + c0);
++        const __nv_bfloat162* wq = reinterpret_cast<const __nv_bfloat162*>(&wa);
++        uint4 a;
++        __nv_bfloat162* ap = reinterpret_cast<__nv_bfloat162*>(&a);
++#pragma unroll
++        for (int e = 0; e < 4; ++e) {
++            const float lo = __bfloat162float(rb[2 * e]) * scale * __low2float(wq[e]);
++            const float hi = __bfloat162float(rb[2 * e + 1]) * scale * __high2float(wq[e]);
++            ap[e] = __floats2bfloat162_rn(lo, hi);
++        }
++        *reinterpret_cast<uint4*>(layer_input + e0) = a;
+     }
+ }
+ 
+@@ -567,8 +718,48 @@
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
++// The reduced sublayer output goes straight into the mHC boundary: x [n, H] (this rank's part) is staged and sent as
++// all_reduce does, then one launch waits for the peers and writes residual_out [n, 4, H] and layer_input [n, H] from
++// the rank-order sum (sum_post_collapse_tok_kernel). residual [n, 4, H] bf16, comb [n, 4, 4] / post [n, 4] / pre [n, 4]
++// fp32, norm_w [H] bf16, H = 5120.
++void all_reduce_post_collapse(int64_t h, const at::Tensor& x, const at::Tensor& residual, const at::Tensor& comb,
++                              const at::Tensor& post, const at::Tensor& pre, const at::Tensor& norm_w,
++                              at::Tensor residual_out, at::Tensor layer_input, double eps) {
++    Ring& g = get(h);
++    TORCH_CHECK(x.dim() == 2 && x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
++                "rdma post-collapse: x must be contiguous bf16 [n, H]");
++    const int n = (int)x.size(0), H = (int)x.size(1);
++    TORCH_CHECK(H == PC_TOK_THREADS * PC_TOK_COLS, "rdma post-collapse: H must be ", PC_TOK_THREADS * PC_TOK_COLS);
++    TORCH_CHECK(residual.dim() == 3 && residual.size(0) == n && residual.size(1) == PC_HC && residual.size(2) == H,
++                "rdma post-collapse: residual must be [n, 4, H]");
++    TORCH_CHECK((uint64_t)n * H * 2 <= g.max_bytes, "rdma post-collapse: x larger than the ring's slots");
++    for (const at::Tensor* tp : std::initializer_list<const at::Tensor*>{&residual, &norm_w, &residual_out, &layer_input})
++        TORCH_CHECK(tp->is_contiguous() && tp->scalar_type() == at::kBFloat16, "rdma post-collapse: bf16 contiguous");
++    for (const at::Tensor* tp : std::initializer_list<const at::Tensor*>{&comb, &post, &pre})
++        TORCH_CHECK(tp->is_contiguous() && tp->scalar_type() == at::kFloat, "rdma post-collapse: fp32 contiguous mixes");
++    TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "rdma post-collapse: 16-byte aligned x");
++    if (g.failed.load()) TORCH_CHECK(false, "rdma all-reduce: ", g.why);
++    if (n == 0) return;
++    const int n16 = n * H / 8;
++    auto stream = c10::cuda::getCurrentCUDAStream();
++    const int sblocks = std::max(1, std::min(16, (n16 + 1023) / 1024));
++    stage_kernel<<<sblocks, STAGE_THREADS, 0, stream>>>(reinterpret_cast<const uint4*>(x.data_ptr()), n16,
++                                                        dev(g.send_ring), dev(g.sizes), dev(g.doorbell), dev(g.sent),
++                                                        g.seq, g.slots, g.max_bytes, dev(g.abort_word), g.staged);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++    sum_post_collapse_tok_kernel<<<n, PC_TOK_THREADS, 0, stream>>>(
++        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), dev(g.recv_ring), dev(g.flags), g.seq, g.rank, g.world,
++        g.slots, g.max_bytes, dev(g.abort_word), g.flagw ? dev(g.rflags) : nullptr, (int)g.nics.size(),
++        reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr()), comb.data_ptr<float>(), post.data_ptr<float>(),
++        pre.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
++        reinterpret_cast<__nv_bfloat16*>(residual_out.data_ptr()), reinterpret_cast<__nv_bfloat16*>(layer_input.data_ptr()),
++        H, (float)eps);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
+ }  // namespace
+ 
++#ifndef EXL3_RDMA_NO_MODULE
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.def("create", &create);
+     m.def("local_info", &local_info);
+@@ -579,4 +770,6 @@
+     m.def("abort", &abort_all);
+     m.def("max_bytes", &max_bytes);
+     m.def("all_reduce", &all_reduce);
+-}
++    m.def("all_reduce_post_collapse", &all_reduce_post_collapse);
++}
++#endif
+--- a/vllm_exl3_moe/rdma.py
++++ b/vllm_exl3_moe/rdma.py
+@@ -104,6 +104,21 @@
+         ext().all_reduce(self.h, x, out)
+         return out
+ 
++    def post_collapse(self, x, residual, post, comb, pre, norm_weight, eps):
++        """All-reduce of x [n, H] straight into the mHC boundary (csrc/exl3_rdma.cu all_reduce_post_collapse): the
++        sum, mHC post, the carried-pre collapse and RMSNorm in one launch after the staging kernel. Returns
++        (residual_out [n, 4, H], layer_input [n, H]), the bits of all_reduce followed by vllm_exl3_moe.mhc.post_collapse."""
++        if not x.is_contiguous() or x.data_ptr() % 16:
++            x = x.contiguous().clone()
++        n, hc, h = residual.shape
++        residual_out = torch.empty_like(residual)
++        layer_input = torch.empty((n, h), dtype=torch.bfloat16, device=x.device)
++        w = norm_weight if norm_weight.dtype == torch.bfloat16 else norm_weight.to(torch.bfloat16)
++        ext().all_reduce_post_collapse(self.h, x, residual.contiguous(), comb.reshape(n, hc, hc).contiguous(),
++                                       post.reshape(n, hc).contiguous(), pre.reshape(n, hc).contiguous(), w.contiguous(),
++                                       residual_out, layer_input, float(eps))
++        return residual_out, layer_input
++
+ 
+ def ring_for(comm) -> RdmaAllReduce | None:
+     """The ring of a vLLM device communicator (built on its first eligible call), or None (NCCL)."""
+@@ -143,3 +158,29 @@
+     all_reduce._exl3_rdma = True
+     CudaCommunicator.all_reduce = all_reduce
+     logger.info("EXL3 RDMA all-reduce: vLLM's TP all-reduce routed for bf16 tensors up to %d KB", MAX_BYTES // 1024)
++
++
++MHC = os.environ.get("EXL3_RDMA_MHC", "0") == "1"
++MHC_HIDDEN = 5120                               # the per-token kernel's layout: 640 threads x 8 columns
++
++
++class RdmaAllReduceMHC:
++    """vLLM V4.1's fused all-reduce + mHC hook (ops/mhc.py _all_reduce_mhc, built for NVLink TP=4) over the RDMA ring
++    for TP=2: called with this rank's unreduced sublayer output, returns (residual_out, layer_input). EXL3_RDMA_MHC=1
++    (with EXL3_RDMA_AR=1). The ring is the TP communicator's (built on the first eager call); if it is off, or x does
++    not fit, the boundary is NCCL's all-reduce then vllm_exl3_moe.mhc.post_collapse: the same bits either way."""
++
++    def __call__(self, x, residual, post_layer_mix, comb_res_mix, pre_mix, norm_weight, norm_eps):
++        from vllm.distributed import get_tp_group
++        comm = get_tp_group().device_communicator
++        if RdmaAllReduce.fits(x) and x.dim() == 2 and x.shape[1] == MHC_HIDDEN and residual.shape[1] == 4:
++            r = ring_for(comm)
++            if r is not None:
++                return r.post_collapse(x, residual, post_layer_mix, comb_res_mix, pre_mix, norm_weight, norm_eps)
++        from . import mhc as exl3_mhc
++        x = get_tp_group().all_reduce(x)
++        return exl3_mhc.post_collapse(x, residual, comb_res_mix, post_layer_mix, pre_mix, norm_weight, norm_eps)
++
++
++def mhc_supported(tp_size: int, hidden: int, hc_mult: int) -> bool:
++    return MHC and enabled() and tp_size == 2 and hidden == MHC_HIDDEN and hc_mult == 4
+--- a/vllm/models/deepseek_v41/nvidia/ops/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+@@ -63,9 +63,24 @@
+     )
+ 
+ 
++def _rdma_mhc_supported(vllm_config: VllmConfig) -> bool:
++    """TP=2 over vllm_exl3_moe's RDMA ring (EXL3_RDMA_MHC=1): the decode boundaries reduce inside the mHC kernel."""
++    try:
++        from vllm_exl3_moe.rdma import mhc_supported
++    except ImportError:
++        return False
++    parallel = vllm_config.parallel_config
++    config = vllm_config.model_config.hf_config
++    return not parallel.enable_expert_parallel and mhc_supported(
++        parallel.tensor_parallel_size, config.hidden_size, config.hc_mult
++    )
++
++
+ def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
+     parallel = vllm_config.parallel_config
+     config = vllm_config.model_config.hf_config
++    if _rdma_mhc_supported(vllm_config):
++        return True
+     if (
+         parallel.tensor_parallel_size != 4
+         or parallel.enable_expert_parallel
+@@ -86,6 +101,16 @@
+     ``supports_mhc_all_reduce`` holds.
+     """
+     global _all_reduce_mhc
++    if _rdma_mhc_supported(vllm_config):
++        from vllm_exl3_moe.rdma import RdmaAllReduceMHC
++
++        _all_reduce_mhc = RdmaAllReduceMHC()
++        logger.info_once(
++            "DSV4.1 mHC: RDMA all-reduce fused with mHC post + collapse + RMSNorm for up to %d tokens "
++            "(vllm_exl3_moe.rdma, EXL3_RDMA_MHC=1).",
++            MHC_OVERLAP_MAX_TOKENS,
++        )
++        return
+     from .cute_dsl import AllReduceMHC
+ 
+     config = vllm_config.model_config.hf_config
+--- a/vllm/distributed/device_communicators/shm_broadcast.py
++++ b/vllm/distributed/device_communicators/shm_broadcast.py
+@@ -119,11 +119,9 @@
+     allows a writer to notify readers to wake up and read from the shared memory
+     buffer. This notification is done over a zmq socket.
+ 
+-    For optimal performance under load we don't want the readers to need to poll
+-    the zmq socket for every read. So the `wait` method here will return
+-    immediately when reads are frequent, and will only enter "idle mode" and
+-    await a notification on the zmq socket after a period of inactivity. This
+-    allows the readers to spin quickly, hence "SpinCondition".
++    Short replies spin for at most one positive polling quantum. Longer waits
++    block on notifications, and the caller rechecks the authoritative shared
++    memory flag after each bounded poll, including after a lost notification.
+ 
+     To support clean shutdown, a separate thread in the reader's process must be
+     able to wake the reader so that it can exit. A separate cancel() method is
+@@ -195,29 +193,26 @@
+     def wait(self, timeout_ms: int | None = None) -> None:
+         """Wait for data on the shared memory buffer.
+ 
+-        Yields the scheduler then returns immediately if it has been less than
+-        self.busy_loop_s since the last read.
+-
+-        Otherwise, enters idle mode and awaits a socket ping for at most
+-        `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
++        Wait for a write or cancellation notification for at most the smallest
++        positive poll interval. The caller rechecks the authoritative SHM flag
++        after each return, including after a lost notification.
+         """
+         assert self.is_reader, "Only readers can wait"
+ 
+-        current_time = time.monotonic()
+-        if current_time <= self.last_read + self.busy_loop_s:
++        # One millisecond is the smallest positive ZMQ poll timeout.
++        # A bounded notification wait releases the CPU while retaining a
++        # one-poll recovery bound if a PUB notification is coalesced or lost.
++        poll_ms = 1 if timeout_ms is None or timeout_ms < 0 else min(timeout_ms, 1)
++        # Preserve the native fast reply path for one poll quantum, then
++        # park on notifications instead of spinning for the old one second.
++        if time.monotonic() <= self.last_read + min(self.busy_loop_s, 1 / 1000):
+             sched_yield()
+-        else:
+-            events = dict(self.poller.poll(timeout=timeout_ms))
+-
+-            if self.read_cancel_socket in events:
+-                logger.debug("Poller received cancel event")
+-            elif self.local_notify_socket in events:
+-                logger.debug("Poller received notify event")
+-                # Since zmq.CONFLATE is set, there will only be one notification
+-                # to read from the socket
+-                self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
+-            else:
+-                logger.debug("Poller timed out")
++            return
++        events = dict(self.poller.poll(timeout=poll_ms))
++        if self.read_cancel_socket in events:
++            logger.debug("Poller received cancel event")
++        elif self.local_notify_socket in events:
++            self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
+ 
+     def notify(self):
+         """Notifies all readers to wake up"""

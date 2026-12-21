@@ -1,0 +1,146 @@
+# Recipe: DeepSeek-V4.1-Flash-1214 EXL3 (dual DGX Spark)
+#
+# EXPERIMENTAL. Serves the DeepSeek-V4.1-Flash-1214 EXL3 trellis quantization
+# on two 128 GB DGX Sparks (GB10) with vLLM TP2, using the regular-lane
+# image built with the DSV4.1-EXL3 patchset: --vllm-ref pins the upstream
+# vLLM tree (6e517b15) the sudoingX patches are anchored to, which switches
+# on docker/patches/dsv41-exl3 plus the runner's EXL3 component block
+# (ExLlamaV3, vllm_exl3_moe plugin, the vendored avifenesh/drinkme 1214
+# layer, precompiled JIT extensions). No separate lane or flag exists: every
+# other build of the regular Dockerfile is unaffected. See
+# docs/research/deepseek-v4.1-flash-1214.md for the full analysis.
+#
+# Why not the native checkpoint: deepseek-ai/DeepSeek-V4.1-Flash-1214 is
+# ~475 GiB (~189 GiB of it Engram tables). Even with the Engram tables on
+# NVMe, TP2 resident weights are ~143-145 GiB per rank against ~121.7 GiB
+# usable per Spark, so native V4.1 needs >= 3 Sparks (see the 3x/4x recipes).
+# This recipe uses the EXL3 2.8 bpw routed-expert quantization instead.
+#
+# Fidelity notes (first live build may need tuning; all fail loudly):
+#   - The torch pins mirror the measured stack's base image (torch 2.13.0).
+#   - FlashInfer is not pinned here: the regular lane builds it from its
+#     default ref. If vLLM 6e517b15 expects an older FlashInfer API, the
+#     build/startup error names the missing symbol; pin --flashinfer-ref.
+#   - The regular lane's own builder patches are main-anchored; at the older
+#     pinned ref one of them may need an anchor refresh (they fail the build
+#     before compilation, so failures are early and loud).
+#
+# Model setup (one time, on BOTH Sparks; ~407 GB per Spark):
+#   hf download Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw \
+#     --revision a3b1cfea181a49f459b0a7874b98cb1a94837472 \
+#     --local-dir "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+#   hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+#     model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
+#     --revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
+#     --local-dir "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+#
+# Launch (the model directory must be mounted at /model):
+#   ./run-recipe.sh deepseek-v4.1-flash-1214 \
+#     -v "$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw:/model:ro" --setup
+#
+# The first --setup build compiles vLLM and ExLlamaV3 from pinned sources on
+# the cluster head and takes hours; later builds reuse BuildKit caches.
+# Recommended on Spark's shared memory: add --earlyoom with a 1.5 GiB
+# MemAvailable floor, e.g. --earlyoom-args "-M 1572864,102400 -s 100 -r 60".
+#
+# Vision profile (upstream tested: 1 image, 131072-token limit):
+#   ... -- --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 2048 \
+#       --kv-cache-memory-bytes 671088640 --limit-mm-per-prompt '{"image":1}' \
+#       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,6,12],"max_cudagraph_capture_size":12}'
+
+recipe_version: "1"
+name: DeepSeek-V4.1-Flash-1214 EXL3 (TP=2)
+description: vLLM serving the DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw checkpoint on a dual DGX Spark cluster (experimental; regular-lane image with the DSV4.1-EXL3 patchset pinned to vLLM 6e517b15)
+
+container: vllm-node-dsv41-exl3
+
+build_args:
+  - --vllm-ref
+  - 6e517b15c1833cf72a7f557ee32524d98682e617
+  - --torch-version
+  - "2.13.0"
+  - --torchvision-version
+  - "0.28.0"
+  - --torchaudio-version
+  - "2.11.0"
+
+cluster_only: true
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  served_model_name: dsv41
+  # Upstream measured profile: 8 concurrent sequences, 3072-token prefill
+  # chunks, ~2.06 GiB FP8 MLA KV pool (~1.5M tokens), 0.88 memory budget.
+  # Upstream ran a 1M-token context; this recipe defaults to 512K (the model
+  # supports up to 1048576 via YaRN) — raise --max-model-len if needed.
+  gpu_memory_utilization: 0.88
+  max_model_len: 524288
+  max_num_seqs: 8
+  max_num_batched_tokens: 3072
+  num_speculative_tokens: 5
+  kv_cache_memory_bytes: "2214592512"
+  max_images: 0
+
+env:
+  HF_HUB_OFFLINE: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  # The lane image bakes its JIT extensions into /root/.cache/torch_extensions;
+  # MAX_JOBS bounds any runtime JIT rebuild. SPARK_*_SOURCE and
+  # FLASHINFER_AUTOTUNE_DIR point at the paths the image build installs.
+  MAX_JOBS: "4"
+  SPARK_SIGN_SOURCE_DIR: "/opt/dsv41-1214-spark/kernels/spark_signs"
+  SPARK_PFX_SOURCE: "/opt/dsv41-1214-spark/kernels/spark_pfx"
+  FLASHINFER_AUTOTUNE_DIR: "/opt/fi_dec16"
+  VLLM_DISABLED_KERNELS: "FlashInferCutlassMxfp8LinearKernel"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
+  VLLM_EXL3_MOE_PARALLEL_GROUPS: "1"
+  EXL3_MOE_COOP_WIDE: "1"
+  EXL3_INT8_GEMV: "0"
+  EXL3_L2PF: "attn,moe,next"
+  EXL3_L2PF_HC: "1"
+  EXL3_MROW_GROUPED: "1"
+  EXL3_ROUTER: "1"
+  EXL3_SMOE_FLAGS: "-DSMOE_RUNFLAGS=1"
+  EXL3_RDMA_AR: "1"
+  EXL3_RDMA_AR_MAX_KB: "512"
+  EXL3_RDMA_MHC: "1"
+  VLLM_DSV41_MHC_OVERLAP: "1"
+  VLLM_DSV41_MHC_FUSED_POST: "1"
+  VLLM_SHORT_CTX_BOUNDS: "512,1025"
+  VLLM_ENGRAM_DISK_SPIN_MS: "1000"
+  VLLM_EXL3_MOE_TF_PROMPT: "1"
+  VLLM_DSPARK_DEPTH_POLICY: "conf"
+  VLLM_DSPARK_ROUND_MS: "28.90,32.85,36.57,40.13,42.62,45.69"
+  VLLM_DSPARK_DRAFT_MS: "0"
+  VLLM_DSPARK_MARKOV_CACHE: "/opt/dsv41-1214/data/markov_top_tokens.json"
+  VLLM_DSPARK_MARKOV_CACHE_ROWS: "2048"
+  VLLM_DSPARK_LOCAL_ARGMAX: "0"
+  # TP_SOCKET_IFNAME is intentionally not set here: launch-cluster.sh exports
+  # it from the saved .env (ETH_IF from autodiscovery) for every recipe.
+  NCCL_CROSS_NIC: "0"
+  NCCL_IB_DISABLE: "0"
+  NCCL_NET: "IB"
+
+command: |
+  vllm serve /model \
+      --host {host} \
+      --port {port} \
+      --served-model-name {served_model_name} \
+      --tensor-parallel-size {tensor_parallel} \
+      --tokenizer-mode deepseek_v41 \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --load-format auto \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --engram-config '{{"cpu_offload":true,"dp_shared_memory":false,"disk_offload":true,"disk_threads":256}}' \
+      --compilation-config '{{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4,6,8,12,16,24,32,40,48],"max_cudagraph_capture_size":48}}' \
+      --kernel-config '{{"enable_flashinfer_autotune":false}}' \
+      --enable-auto-tool-choice \
+      --tool-call-parser deepseek_v41 \
+      --reasoning-parser deepseek_v41 \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens},"draft_sample_method":"probabilistic"}}' \
+      --kv-cache-memory-bytes {kv_cache_memory_bytes} \
+      --limit-mm-per-prompt '{{"image":{max_images}}}'

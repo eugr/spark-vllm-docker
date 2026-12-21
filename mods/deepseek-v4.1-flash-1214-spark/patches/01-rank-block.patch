@@ -1,0 +1,171 @@
+--- a/vllm_exl3_moe/bank.py
++++ b/vllm_exl3_moe/bank.py
+@@ -12,6 +12,8 @@
+     w2_svh  [E, H]      (not cut)
+ Each rank keeps intermediate channels [rank * I_loc, (rank + 1) * I_loc) of every expert, cut from
+ the full exllamav3 tensors at load time (plan.shard_slices; exact because the cut is 128-aligned).
++A rank-blocked checkpoint (convert_rankblock.py) stores w1/w3 trellis as [tp, H/16, I_loc/16, 16K]: the rank
++takes its own contiguous block instead of a strided column cut that pages in both ranks' halves.
+ """
+ 
+ from __future__ import annotations
+@@ -96,18 +98,25 @@
+             k = b.k_gu if gate_up else b.k_d
+             rows, cols = (self.hidden, self.inter_full) if gate_up else (self.inter_full, self.hidden)
+             want = trellis_shape(rows, cols, k)
+-            if tuple(w.shape) != want or w.dtype != torch.int16:
+-                raise ValueError(f"expert {e} {proj}.trellis: got {tuple(w.shape)} {w.dtype}; the plan's "
+-                                 f"K={k} means {want} int16 (plan and checkpoint disagree)")
+             a, z = sl.trellis_range
+-            src = w.narrow(sl.trellis_dim, a, z - a)
++            if gate_up and w.dim() == 4:      # convert_rankblock.py layout [tp, rows/16, I_loc/16, 16K]
++                want = (self.tp_size, want[0], z - a, want[2])
++                if tuple(w.shape) != want or w.dtype != torch.int16:
++                    raise ValueError(f"expert {e} {proj}.trellis: got {tuple(w.shape)} {w.dtype}; rank-blocked K={k} "
++                                     f"at tp={self.tp_size} means {want} int16")
++                src = w[self.tp_rank]
++            else:
++                if tuple(w.shape) != want or w.dtype != torch.int16:
++                    raise ValueError(f"expert {e} {proj}.trellis: got {tuple(w.shape)} {w.dtype}; the plan's "
++                                     f"K={k} means {want} int16 (plan and checkpoint disagree)")
++                src = w.narrow(sl.trellis_dim, a, z - a)
+             if proj == PROJ_GATE:
+                 off, n = bl.off_w1[p], bl.words_w1[p]
+             elif proj == PROJ_UP:
+                 off, n = bl.off_w3[p], bl.words_w1[p]
+             else:
+                 off, n = bl.off_w2[p], bl.words_w2[p]
+-            copy_from_host(dst[off:off + n].view(src.shape), src)     # w1/w3 source is a strided column cut
++            copy_from_host(dst[off:off + n].view(src.shape), src)     # 3-D w1/w3 source is a strided column cut
+         elif kind in ("suh", "svh"):
+             if w.dtype != torch.float16:
+                 raise ValueError(f"expert {e} {proj}.{kind}: dtype {w.dtype}, want float16")
+--- a/vllm_exl3_moe/hostcopy.py
++++ b/vllm_exl3_moe/hostcopy.py
+@@ -12,14 +12,110 @@
+    NV_ERR_NO_MEMORY from _memdescAllocInternal that day).
+ So every load copy goes CPU -> one pinned staging buffer (allocated on first use, while memory is still free, grown
+ on demand, reused) -> device: the CPU memcpy only reads the mapped pages, and the DMA source is already pinned.
++
++The memcpy faults the mapped pages in one read_ahead_kb window (128 KiB on the Sparks) at a time. Before it,
++willneed() madvises MADV_WILLNEED over the source's pages so the kernel queues all the reads up front. One call reads
++at most max(read_ahead_kb, max_sectors_kb) of the file's device (mm/readahead.c force_page_cache_ra) and silently
++drops the rest, so calls are that size, never over 2 MiB (measured: 2 MiB calls on a 512 KiB device left 24% of the
++range cached, 512 KiB calls 100%). safe_open maps each file through torch.UntypedStorage.from_file and slices that
++storage, so there is no Python mmap object to call .madvise on and the slice's storage has no filename: the call goes
++through libc on data_ptr(), and "file-backed" plus the device come from /proc/self/maps (cached; re-read only for an
++address it has not seen).
+ """
+ 
+ from __future__ import annotations
++
++import bisect
++import ctypes
++import os
+ 
+ import torch
+ 
+ _STAGE: torch.Tensor | None = None
+ _STAGE_MIN = 64 << 20
++
++_MADV_WILLNEED = 3
++_ADVISE_MAX = 2 << 20
++_PAGE = os.sysconf("SC_PAGE_SIZE")
++_madvise = None
++_maps: tuple[list[int], list[int], list[str | None]] | None = None   # sorted starts, ends, device of a regular file
++_chunks: dict[str, int] = {}
++WILLNEED = {"calls": 0, "bytes": 0, "failed": 0}
++
++
++def _read_maps() -> tuple[list[int], list[int], list[str | None]]:
++    starts, ends, devs = [], [], []
++    with open("/proc/self/maps") as f:
++        for line in f:
++            p = line.split(None, 5)
++            a, _, z = p[0].partition("-")
++            path = p[5].strip() if len(p) > 5 else ""
++            starts.append(int(a, 16))
++            ends.append(int(z, 16))
++            regular = p[4] != "0" and path.startswith("/") and not path.startswith(("/dev/", "/memfd:"))
++            devs.append(p[3] if regular else None)
++    return starts, ends, devs
++
++
++def _file_dev(a: int, z: int) -> str | None:
++    """Device ("fc:00") of the one regular-file mapping holding [a, z), else None. A miss re-reads the maps once; a
++    known anonymous range does not."""
++    global _maps
++    for fresh in (False, True):
++        if fresh or _maps is None:
++            _maps = _read_maps()
++        starts, ends, devs = _maps
++        i = bisect.bisect_right(starts, a) - 1
++        if i >= 0 and a < ends[i]:
++            if devs[i] is None or z <= ends[i]:
++                return devs[i]
++    return None
++
++
++def _chunk(dev: str) -> int:
++    c = _chunks.get(dev)
++    if c is None:
++        maj, mn = (int(x, 16) for x in dev.split(":"))
++        kb = 0
++        for q in (f"/sys/dev/block/{maj}:{mn}/queue", f"/sys/dev/block/{maj}:{mn}/../queue"):   # disk, partition
++            for n in ("read_ahead_kb", "max_sectors_kb"):
++                try:
++                    with open(os.path.join(q, n)) as f:
++                        kb = max(kb, int(f.read()))
++                except (OSError, ValueError):
++                    pass
++            if kb:
++                break
++        c = _chunks[dev] = max(_PAGE, min((kb or 128) << 10, _ADVISE_MAX) // _PAGE * _PAGE)   # unknown: 128 KiB
++    return c
++
++
++def willneed(src: torch.Tensor) -> None:
++    """MADV_WILLNEED over the file pages under a CPU tensor (any strides); a no-op otherwise. Never raises."""
++    global _madvise
++    try:
++        if src.device.type != "cpu" or src.numel() == 0:
++            return
++        a = src.data_ptr()
++        z = a + src.element_size() * (1 + sum((n - 1) * s for n, s in zip(src.shape, src.stride())))
++        dev = _file_dev(a, z)
++        if dev is None:
++            return
++        step = _chunk(dev)
++        if _madvise is None:
++            f = ctypes.CDLL(None, use_errno=True).madvise
++            f.argtypes, f.restype = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int), ctypes.c_int
++            _madvise = f
++        a -= a % _PAGE
++        WILLNEED["calls"] += 1
++        WILLNEED["bytes"] += z - a
++        while a < z:
++            n = min(step, z - a)
++            if _madvise(a, n, _MADV_WILLNEED):
++                WILLNEED["failed"] += 1
++            a += n
++    except Exception:
++        WILLNEED["failed"] += 1
+ 
+ 
+ def _stage(nbytes: int) -> torch.Tensor:
+@@ -32,6 +128,7 @@
+ 
+ def copy_from_host(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+     """dst.copy_(src); a CPU src goes through the pinned staging buffer (synchronous, so the buffer is free again)."""
++    willneed(src)
+     if src.device.type == "cpu" and dst.device.type != "cpu":
+         nbytes = src.numel() * src.element_size()
+         if nbytes == 0:
+@@ -44,5 +141,6 @@
+ 
+ def release_stage() -> None:
+     """Drop the staging buffer once the load is done (it is only needed while weights stream in)."""
+-    global _STAGE
++    global _STAGE, _maps
+     _STAGE = None
++    _maps = None
