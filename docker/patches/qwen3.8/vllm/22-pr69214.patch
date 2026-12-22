@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: db7c12f0675337de3af720093f2a18c5e1759f35
+Refresh-Base: 1962218ab44de15dace87130f2fe6274eec0ed51
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
@@ -409,12 +409,12 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index 50921862badc4fc6486c6198b0f004981f365893..dab4934945156c429fa2a2c5fae2d59efa952caa 100644
+index bc44ee559ecf1302df6d468e58c362d8fa33c0e9..5771c84c245b70367ebc4b1a5fd199a91cc6320a 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
-@@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
-             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
-         },
+@@ -283,6 +283,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
+         trust_remote_code=True,
+         extras={"sft": "domyn/Domyn-Edge-SFT"},
      ),
 +    "Dory2ForCausalLM": _HfExamplesInfo(
 +        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
@@ -429,8 +429,8 @@ index 50921862badc4fc6486c6198b0f004981f365893..dab4934945156c429fa2a2c5fae2d59e
 +            "layer_types": ["linear_attention", "full_attention", "mlp"] * 3,
 +        },
 +    ),
-     "ErgoForCausalLM": _HfExamplesInfo(
-         "Amazon-FMR/Ergo",
+     "DoryForCausalLM": _HfExamplesInfo(
+         "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
          use_original_num_layers=True,
 diff --git a/tests/models/test_dory2.py b/tests/models/test_dory2.py
 new file mode 100644
@@ -4576,17 +4576,13 @@ index 0000000000000000000000000000000000000000..6de5dfabdcca3c6fe9d176c0a469976a
 +            loaded.add(name)
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index 57303b47ec736086971a50723da246def7772c7e..4eb5fef24294dac68b5e575af055c65f2e0f2b5d 100644
+index ad648b34ec155f2e99ea1c23c17f60f877a79349..f388a179097648a6f8548d5db43f443125666a5c 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
-@@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
-     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
+@@ -100,2 +100,3 @@ _TEXT_GENERATION_MODELS = {
      "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
-     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
 +    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
-     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
-     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
-     "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
+     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
 index 8a04d2ed86bb7632e8aefb4f253d56b1f10ed52d..2ae7dd6ef01f54b174a28c5a301fde817cb5db8e 100644
 --- a/vllm/transformers_utils/config.py
