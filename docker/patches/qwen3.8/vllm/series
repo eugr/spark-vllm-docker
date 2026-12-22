@@ -25,3 +25,4 @@
 25-qwen4-aux-hidden-state.patch
 # CUTLASS DSL 4.8.0 supports Qwen4's upstream cutlass.memory.SmemAllocator.
 27-pr75379.patch
+28-pr73631.patch

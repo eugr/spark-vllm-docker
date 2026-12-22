@@ -391,6 +391,69 @@ class PatchSeriesTests(unittest.TestCase):
         for layer in experts:
             layer.update_expert_map.assert_called_once_with()
 
+    def test_inkling2_offloads_during_layer_construction_only_with_sm100_uva(self):
+        patch_name = "28-pr73631.patch"
+        series = PROJECT / "docker/patches/qwen3.8/vllm/series"
+        self.assertEqual(series.read_text().splitlines().count(patch_name), 1)
+        _, updated = self.apply_upstream_excerpt(
+            patch_name, "vllm/models/inkling2/nvidia/model.py",
+            "inkling2_upstream.py", ("+        offloader = get_offloader()",),
+        )
+
+        events = []
+
+        class NoopOffloader:
+            pass
+
+        class UVAOffloader:
+            cpu_offload_max_bytes = 1
+            uva_offloading = True
+
+            def wrap_modules(self, layers):
+                for layer in layers:
+                    events.append(("offload", layer))
+                    yield layer
+
+        def make_layer(self, config, i, quant_config, prefix):
+            events.append(("create", i))
+            return i
+
+        namespace = {
+            "nn": SimpleNamespace(ModuleList=list),
+            "Inkling2RMSNorm": Mock(), "Inkling2AttnRes": Mock(),
+            "NoopOffloader": NoopOffloader, "UVAOffloader": UVAOffloader,
+            "get_offloader": Mock(), "use_sm100_kernels": Mock(),
+        }
+        exec(updated, namespace)
+        model = namespace["Inkling2Model"]
+        model._make_layer = make_layer
+        config = SimpleNamespace(hidden_size=32, rms_norm_eps=1e-6, num_hidden_layers=2)
+
+        zero = UVAOffloader()
+        zero.cpu_offload_max_bytes = 0
+        inactive = UVAOffloader()
+        inactive.uva_offloading = False
+        for offloader, sm100, expected in (
+            (NoopOffloader(), False, "plain"),
+            (zero, False, "plain"),
+            (UVAOffloader(), True, "offload"),
+            (UVAOffloader(), False, "reject"),
+            (inactive, True, "reject"),
+            (object(), True, "reject"),
+        ):
+            with self.subTest(offloader=offloader, sm100=sm100):
+                events.clear()
+                namespace["get_offloader"].return_value = offloader
+                namespace["use_sm100_kernels"].return_value = sm100
+                if expected == "reject":
+                    with self.assertRaisesRegex(NotImplementedError, "active UVA"):
+                        model(config, None, "model")
+                    self.assertEqual(events, [])
+                    continue
+                self.assertEqual(model(config, None, "model").layers, [0, 1])
+                actions = ("create", "offload") if expected == "offload" else ("create",)
+                self.assertEqual(events, [(action, i) for i in range(2) for action in actions])
+
     def test_adaptive_mtp_preserves_upstream_module_and_prefix_cache_tests(self):
         upstream, updated = self.apply_upstream_excerpt(
             "04-pr60068.patch", "tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py",

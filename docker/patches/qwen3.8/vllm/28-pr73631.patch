@@ -1,0 +1,150 @@
+Subject: [PATCH] [PR #73631] Add CPU offloading support for Inkling2 Small on DGX Station
+Upstream-PR: https://github.com/vllm-project/vllm/pull/73631
+Upstream-Commit: 3951a3fa3737139696377661caca2376e1c87a8f
+Refresh-Base: d9a88ff0e777f1027fb7d7791121683f2971ae15
+
+diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
+index ba33447869ce9df0e5be8931bfef21a4fd751493..8d31487c11714b9210c788c566e6a574a57a71c7 100644
+--- a/docs/models/supported_models.md
++++ b/docs/models/supported_models.md
+@@ -693,6 +693,13 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
+ | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
+ | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
+
++!!! note "Inkling 2 Small CPU weight offloading on NVIDIA GB300"
++
++    Inkling 2 Small supports UVA CPU weight offloading on SM100-family GPUs,
++    including GB300. To target the decoder expert weights, set
++    `--cpu-offload-params experts` and a positive `--cpu-offload-gb` budget.
++    The default budget of zero keeps the weights on the GPU.
++
+ !!! note "Inkling 2 on NVIDIA Rubin"
+
+     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on
+diff --git a/tests/models/inkling2/test_model.py b/tests/models/inkling2/test_model.py
+index e089ccef00fff8a4868e45b155f55e530502e896..7a802e203b1a835925cdb7d3af5ec93feb7c863e 100644
+--- a/tests/models/inkling2/test_model.py
++++ b/tests/models/inkling2/test_model.py
+@@ -495,6 +495,72 @@ def test_tiny_model_generates(
+         assert 0 <= accepted <= drafted
+
+
++@pytest.mark.skipif(
++    not current_platform.is_device_capability_family(100),
++    reason="Inkling2 expert weight offloading requires SM100-family kernels",
++)
++def test_tiny_model_offloads_experts(tmp_path, enable_pickle):
++    """Check expert placement and output parity with GPU-resident weights."""
++    # The dummy loader seeds each tensor deterministically in both engines.
++    engine_args = dict(
++        model=_write_model(tmp_path, TINY_CONFIG),
++        load_format="dummy",
++        skip_tokenizer_init=True,
++        tokenizer_mode="hf",
++        enforce_eager=True,
++        gpu_memory_utilization=0.035,
++        max_num_batched_tokens=256,
++        max_model_len=2048,
++        max_num_seqs=1,
++        limit_mm_per_prompt={"image": 0},
++    )
++    prompts = [{"prompt_token_ids": [2, 3, 4]}]
++    sampling_params = SamplingParams(
++        max_tokens=2,
++        temperature=0,
++        ignore_eos=True,
++        detokenize=False,
++        logprobs=5,
++    )
++
++    def offloaded_params(model: torch.nn.Module) -> list[str]:
++        return [
++            name
++            for name, param in model.named_parameters()
++            if getattr(param, "_vllm_is_uva_offloaded", False)
++        ]
++
++    llm = LLM(
++        **engine_args,
++        cpu_offload_gb=1,
++        # "model" must not match the layer-relative parameter names.
++        cpu_offload_params={"experts", "model"},
++    )
++    (offloaded,) = llm.apply_model(offloaded_params)
++    assert any(name.endswith(".experts.w13_weight") for name in offloaded)
++    assert any(name.endswith(".experts.w2_weight") for name in offloaded)
++    assert all(".experts." in name for name in offloaded)
++    actual = llm.generate(prompts, sampling_params)[0].outputs[0]
++    del llm
++    cleanup_dist_env_and_memory()
++
++    llm = LLM(**engine_args)
++    (offloaded,) = llm.apply_model(offloaded_params)
++    assert not offloaded
++    expected = llm.generate(prompts, sampling_params)[0].outputs[0]
++
++    assert len(actual.token_ids) == len(expected.token_ids) == 2
++    assert actual.token_ids == expected.token_ids
++    assert actual.logprobs is not None and expected.logprobs is not None
++    assert len(actual.logprobs) == len(expected.logprobs) == 2
++    for observed_step, expected_step in zip(actual.logprobs, expected.logprobs):
++        assert observed_step.keys() == expected_step.keys()
++        for token_id in expected_step:
++            assert observed_step[token_id].logprob == pytest.approx(
++                expected_step[token_id].logprob, abs=1e-5
++            )
++
++
+ def _record_moe_routing(model: torch.nn.Module) -> None:
+     """Redraw the routers (dummy weights route every token alike) and the
+     loop message controllers (dummy ones leave every pass alike), then
+diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
+index 8f3388044817105e27cf2d06af00bb9d902b0ded..a29465ad7cda9e745c1c1c6e6ea62965cc8cdfc4 100644
+--- a/vllm/models/inkling2/nvidia/model.py
++++ b/vllm/models/inkling2/nvidia/model.py
+@@ -41,6 +41,7 @@ from vllm.model_executor.models.utils import (
+     WeightsMapper,
+     _merge_multimodal_embeddings,
+ )
++from vllm.model_executor.offloader import NoopOffloader, UVAOffloader, get_offloader
+ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.sequence import IntermediateTensors
+@@ -67,6 +68,7 @@ from .lora import (
+ )
+ from .lora import register as register_lora
+ from .moe import Inkling2MoE, QuantFormat
++from .ops import use_sm100_kernels
+ from .ops.allreduce import Inkling2AllReduceWorkspace
+ from .ops.attention import compute_log_scaling_tau
+ from .ops.attn_res import attn_res
+@@ -262,10 +264,28 @@ class Inkling2Model(nn.Module):
+         self.embed_norm = Inkling2RMSNorm(
+             config.hidden_size, config.rms_norm_eps, out_dtype=None
+         )
+-        self.layers = nn.ModuleList(
++        layers = (
+             self._make_layer(config, i, quant_config, f"{prefix}.layers.{i}")
+             for i in range(config.num_hidden_layers)
+         )
++        offloader = get_offloader()
++        # Decoder submodule calls bypass layer forward hooks, so offload needs UVA.
++        # SM100 loading preserves expert storage. Humming repacks the weights.
++        if isinstance(offloader, NoopOffloader) or (
++            isinstance(offloader, UVAOffloader) and offloader.cpu_offload_max_bytes == 0
++        ):
++            self.layers = nn.ModuleList(layers)
++        elif (
++            isinstance(offloader, UVAOffloader)
++            and offloader.uva_offloading
++            and use_sm100_kernels()
++        ):
++            self.layers = nn.ModuleList(offloader.wrap_modules(layers))
++        else:
++            raise NotImplementedError(
++                "NVIDIA Inkling2 weight offloading requires active UVA and "
++                "SM100-family kernels"
++            )
+         self.attn_res = Inkling2AttnRes(config)
+         self.norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
+         # Large batches keep a token shard of the hidden stream on each rank.
