@@ -237,6 +237,10 @@ class DependencyBuildTests(unittest.TestCase):
         for path, content in {
             "requirements/build/cuda.txt": "torch==0.0.0\npackaging\n",
             "requirements/cuda.txt": "nvidia-cutlass-dsl[cu13]==4.6.0\nflashinfer-python\n",
+            "requirements/common.txt": (
+                "setuptools>=78.1.1,<81.0.0; python_version > '3.11' # used by triton\n"
+                "setuptools-scm>=8\n"
+            ),
             "requirements/test/cuda.txt": "triton\nfastsafetensors\npytest\n",
         }.items():
             target = self.root / path
@@ -272,6 +276,10 @@ class DependencyBuildTests(unittest.TestCase):
             "nvidia-cutlass-dsl[cu13]==4.8.0\n",
         )
         self.assertEqual((self.root / "torch-helper.log").read_text(), helper + "\n")
+        self.assertEqual(
+            (self.root / "requirements/common.txt").read_text(),
+            "setuptools>=84.1.0; python_version > '3.11'\nsetuptools-scm>=8\n",
+        )
         self.assertEqual(self.commands(), [{
             "args": ["pip", "install", "-r", "requirements/build/cuda.txt", "setuptools-rust>=1.9.0"],
             "arch": None,
