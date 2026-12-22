@@ -50,7 +50,8 @@
 # twins are used. Override with -e EXL3_RDMA_GID=... or select one device via
 # -e EXL3_RDMA_DEVICES=... if the fabric requires a different GID.
 #
-# Vision profile (upstream tested: 1 image, 131072-token limit):
+# Vision: the recipe defaults to 2 images per prompt. Upstream's tested
+# vision profile used 1 image with a 131072-token limit:
 #   ... -- --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 2048 \
 #       --kv-cache-memory-bytes 671088640 --limit-mm-per-prompt '{"image":1}' \
 #       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,6,12],"max_cudagraph_capture_size":12}'
@@ -93,11 +94,13 @@ defaults:
   max_num_batched_tokens: 3072
   num_speculative_tokens: 5
   kv_cache_memory_bytes: "2214592512"
-  max_images: 0
+  max_images: 2
 
 env:
   HF_HUB_OFFLINE: "1"
   PYTHONDONTWRITEBYTECODE: "1"
+  # Use the Rust OpenAI frontend binary built into the regular-lane image.
+  VLLM_USE_RUST_FRONTEND: "1"
   # The lane image bakes its JIT extensions into /root/.cache/torch_extensions;
   # MAX_JOBS bounds any runtime JIT rebuild. SPARK_*_SOURCE and
   # FLASHINFER_AUTOTUNE_DIR point at the paths the image build installs.

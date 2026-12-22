@@ -698,7 +698,9 @@ that.
 The shipped recipe defaults `--max-model-len` to 524288 (512K) at the
 requester's preference; upstream's measured text profile ran 1048576. The
 fixed ~2.06 GiB KV pool (~1.5M tokens at the measured ~1,334-1,790 B/token)
-still covers 512K contexts, so no other setting changed.
+still covers 512K contexts. It defaults `--limit-mm-per-prompt` to
+`{"image":2}` and enables `VLLM_USE_RUST_FRONTEND=1` for the regular-lane
+Rust OpenAI frontend.
 
 ### 9.4 The wider `-1214` EXL3 ecosystem (fetched 2026-12-20, after §9.1-9.3)
 

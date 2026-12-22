@@ -438,6 +438,19 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("-e EXL3_RDMA_GID=3", result.stdout)
         self.assertNotIn("-e EXL3_RDMA_GID=1", result.stdout)
 
+    def test_exl3_recipe_defaults_two_images_and_rust_frontend(self):
+        recipe_name = "deepseek-v4.1-flash-1214"
+        recipe = self.runner.load_recipe(ROOT / "recipes" / f"{recipe_name}.yaml")
+        self.assertEqual(recipe["defaults"].get("max_images"), 2)
+        self.assertEqual(recipe["env"].get("VLLM_USE_RUST_FRONTEND"), "1")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "run-recipe.py"), recipe_name, "--dry-run",
+             "--config", "/dev/null", "-n", "10.0.0.1,10.0.0.2"],
+            capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--limit-mm-per-prompt '{\"image\":2}'", result.stdout)
+        self.assertIn("-e VLLM_USE_RUST_FRONTEND=1", result.stdout)
+
     def test_cached_model_is_distributed_to_every_ring_worker(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env") as file:
             file.write(config()); file.flush()
