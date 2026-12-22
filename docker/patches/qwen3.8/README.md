@@ -113,8 +113,11 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
-The regular series applies to vLLM `d743315c93bb45410426d4e819dbd9f076092cf9`
-and FlashInfer `b1b45062553747256233867f49f238fc6d19b60f`. Patch 21 carries
+The regular series applies to vLLM `db7c12f0675337de3af720093f2a18c5e1759f35`
+and FlashInfer `7bfe2eb0c69a13f344ca6093da7d30a0cf3d8c74`. Patches 07 and 21
+request weight-only NVFP4 with `activation_quant_key=None` for the dynamic
+selection test and the sparse draft head. Patch 22 adds Dory2 to the updated
+supported-model table. Patch 21 carries
 the current #60226 head, `28c245c0f874c31e11b437503e94174446b1b361`,
 on top of the combined sparse-head implementation in patch 03.
 Qwen4Exp PR #72364 merged at PR head `ae6dbc014e2bdac04bd28e776efe294117323c22`.

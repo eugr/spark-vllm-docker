@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,15 @@ spec = importlib.util.spec_from_file_location(
     "update_opencv_ffmpeg", ROOT / "docker/update_opencv_ffmpeg.py"
 )
 ffmpeg = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ffmpeg)
+if importlib.util.find_spec("packaging") is None:
+    # The stock Python CI image ships packaging inside pip. Exercise the
+    # real version parser without installing anything in the offline test.
+    from pip._vendor.packaging import version as packaging_version
+
+    with patch.dict(sys.modules, {"packaging.version": packaging_version}):
+        spec.loader.exec_module(ffmpeg)
+else:
+    spec.loader.exec_module(ffmpeg)
 
 
 class RunnerPackageTests(unittest.TestCase):

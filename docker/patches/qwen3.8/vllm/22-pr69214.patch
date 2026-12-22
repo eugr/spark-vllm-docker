@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 956def4013b0de4a83f2075b11287d35a3119870
+Refresh-Base: db7c12f0675337de3af720093f2a18c5e1759f35
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
@@ -66,7 +66,7 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051a
        tests/models/test_alice_ai_config.py
        tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index d724f8bcf948398b38af1f7a01faa176e1c0bfed..226e4113f0f007572ea945f55a9a64bef05dbd3a 100644
+index 62cf77be7da35ee7dcd543e67e558f1c241d6687..fb9fb8eb6f2f4cbff22c9225b27c272054ebc8d0 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
 @@ -403,6 +403,7 @@ th {
@@ -75,7 +75,7 @@ index d724f8bcf948398b38af1f7a01faa176e1c0bfed..226e4113f0f007572ea945f55a9a64be
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 +| `Dory2ForCausalLM` | Dory2.0 | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` | | |
  | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
- | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16` | | |
+ | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | | |
  | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
 diff --git a/tests/kernels/mamba/test_gated_delta_product.py b/tests/kernels/mamba/test_gated_delta_product.py
 new file mode 100644

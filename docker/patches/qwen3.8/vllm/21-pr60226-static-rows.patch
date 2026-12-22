@@ -659,7 +659,7 @@ index 921f97413097e0aff9766d26f8ccbde71a203f99..4d3ee621c98acf5813f8a8182488c2c3
      eos_ids: list[int] = []
      for eos in (
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
-index b8d64e7a52c4350b5849190f82a95d921f9eed48..ac1941a29163424d07bd6971b0c0b6e313b115dd 100644
+index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad55d222fc 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
 @@ -5,12 +5,14 @@ linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
@@ -741,7 +741,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..ac1941a29163424d07bd6971b0c0b6e3
 +        replace_parameter(layer, "weight", packed)
 +        replace_parameter(layer, "weight_scale", scales)
 +        replace_parameter(layer, "weight_global_scale", global_scale)
-+        self.kernel = init_nvfp4_linear_kernel(use_a16=True)
++        self.kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
 +        self.kernel.process_weights_after_loading(layer)
 +
 +    def apply(
