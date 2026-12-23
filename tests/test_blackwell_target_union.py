@@ -69,6 +69,31 @@ endfunction()
             self.assertEqual(selector.read_text(), native)
             self.assertIn("10.3;11.0;12.0;12.1", (self.root / "CMakeLists.txt").read_text())
 
+    def test_cuda_module_preserves_other_compiler_targets(self):
+        (self.root / "CMakeLists.txt").write_text("  vllm_configure_cuda_archs()\n")
+        module = self.helper.with_name("cuda.cmake")
+        original = SIGNATURE + """
+  set(_selected)
+  foreach(_tgt IN LISTS TGT_CUDA_ARCHS)
+  endforeach()
+endfunction()
+function(vllm_configure_cuda_archs)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
+      list(APPEND _supported 10.7)
+    endif()
+    list(APPEND _supported 11.0 12.0)
+  else()
+    list(APPEND _supported 10.1 10.3 12.0 12.1)
+  endif()
+endfunction()
+"""
+        module.write_text(original)
+        expected = original.replace("_supported 11.0 12.0)", "_supported 10.3 11.0 12.0 12.1)")
+        for targets in ("12.1a", "10.3a 12.0a 12.1a"):
+            self.patch(targets)
+            self.assertEqual(module.read_text(), expected)
+
     @unittest.skipUnless(shutil.which("cmake"), "requires CMake")
     def test_per_device_selection_preserves_exact_and_ptx_constraints(self):
         self.patch("10.3a 12.0a 12.1a")

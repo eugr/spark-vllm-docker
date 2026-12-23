@@ -31,7 +31,24 @@ cuda13_subarchitectures = (
     '"7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.3;11.0;12.0;12.1")'
 )
 
+signature = "function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)\n"
+native_loop = signature + "  set(_selected)\n  foreach(_tgt IN LISTS TGT_CUDA_ARCHS)\n"
+
 text = target.read_text()
+if "  vllm_configure_cuda_archs()\n" in text:
+    # Current upstream configures targets and selects kernel images in cuda.cmake.
+    module = source_root / "cmake/cuda.cmake"
+    content = module.read_text()
+    original = "    list(APPEND _supported 11.0 12.0)\n  else()"
+    enabled = "    list(APPEND _supported 10.3 11.0 12.0 12.1)\n  else()"
+    if (native_loop not in content or
+            content.count(original) + content.count(enabled) != 1):
+        raise SystemExit("Unrecognized CUDA architecture configuration in cmake/cuda.cmake")
+    if original in content:
+        module.write_text(content.replace(original, enabled))
+    print("Using upstream per-target CUDA selection with SM103 and SM121 enabled")
+    raise SystemExit(0)
+
 if cuda13_subarchitectures in text:
     print("CUDA 13 Blackwell subarchitecture allow-list already present; skipping")
 elif text.count(cuda13_sm121) == 1:
@@ -51,7 +68,6 @@ else:
 # list, PTX policy and exact-match preference on each call.
 if len(os.environ.get("TORCH_CUDA_ARCH_LIST", "").replace(";", " ").split()) > 1:
     helper = source_root / "cmake/utils.cmake"
-    signature = "function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)\n"
     per_device = """  list(LENGTH TGT_CUDA_ARCHS _target_count)
   if(_target_count GREATER 1)
     set(_target_union)
@@ -69,7 +85,6 @@ if len(os.environ.get("TORCH_CUDA_ARCH_LIST", "").replace(";", " ").split()) > 1
     # family images across targets. Keep that selector intact.
     if 'include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")' in content:
         selector = (helper.parent / "cuda_archs.cmake").read_text()
-        native_loop = signature + "  set(_selected)\n  foreach(_tgt IN LISTS TGT_CUDA_ARCHS)\n"
         if native_loop not in selector:
             raise SystemExit("Unrecognized CUDA target selector in cmake/cuda_archs.cmake")
         print("Using upstream per-target CUDA architecture selection")

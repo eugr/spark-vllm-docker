@@ -117,6 +117,17 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+On vLLM `63e71198aabc0bede331cbc32fc7bbba9283d881`, patch 22 preserves
+the Eka entries beside Dory2 in the config registry and supported-model table.
+Patch 28 tracks #73631 at `77e85ff9c03da0babac95811192f84e09b25ea80`.
+Its regression test checks expert-only offload within decoder layers so an
+offloaded embedding can coexist with the selected experts.
+
+On FlashInfer `2a56e6ea1e4745ba2dfe129267356e1cf6c64b79`, patch 02 retains
+the upstream low-latency backend's 16-byte scale alignment requirement alongside
+the SM12x CuTe DSL backend documentation. The other vendored PR heads match
+the recorded revisions, including #60226's follow-up in patch 21.
+
 The series through patch 28 applies to vLLM
 `1962218ab44de15dace87130f2fe6274eec0ed51` and
 `db7c12f0675337de3af720093f2a18c5e1759f35`. Patch 22 inserts Dory2 before

@@ -2,18 +2,18 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 1962218ab44de15dace87130f2fe6274eec0ed51
+Refresh-Base: 63e71198aabc0bede331cbc32fc7bbba9283d881
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051aa59c7db2 100644
+index e85c565eb152d0454b21523f42129a54b0b378f1..808b8f436646d8d75142aea5c31d5b50c0741748 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -259,6 +259,34 @@ steps:
+@@ -268,6 +268,34 @@ steps:
        - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
        - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
- 
+
 +- label: ":nvidia: (H100) Dory2.0 inference"
 +  key: dory2-inference
 +  timeout_in_minutes: 60
@@ -45,7 +45,7 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051a
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -796,6 +824,8 @@ steps:
+@@ -824,6 +852,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
@@ -54,7 +54,7 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051a
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -841,6 +871,10 @@ steps:
+@@ -868,6 +898,10 @@ steps:
        tests/models/test_dspark_mla.py
        tests/models/transformers/test_layer_registry.py
        tests/models/test_dory.py
@@ -66,17 +66,17 @@ index 5d559070314a22f9da5f1cf69e1dfd2cad132b47..fbb69e2557742a043dbb2c2188c2051a
        tests/models/test_alice_ai_config.py
        tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index 62cf77be7da35ee7dcd543e67e558f1c241d6687..fb9fb8eb6f2f4cbff22c9225b27c272054ebc8d0 100644
+index 7cf5caf3653f91d9a5b8c88156c0f7c8f847e05a..3e0640160959516279d3e16086c8e45c0de8658d 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
-@@ -403,6 +403,7 @@ th {
+@@ -402,6 +402,7 @@ th {
  | `DeepseekV4ForCausalLM` | DeepSeek-V4 | `deepseek-ai/DeepSeek-V4-Flash`, `deepseek-ai/DeepSeek-V4-Pro`, etc. | | ✅︎ |
  | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
  | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 +| `Dory2ForCausalLM` | Dory2.0 | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` | | |
  | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
+ | `EkaV1ForCausalLM` | EKA-1 | `soketlabs/EKA-1`, etc. | | ✅︎ |
  | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | | |
- | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
 diff --git a/tests/kernels/mamba/test_gated_delta_product.py b/tests/kernels/mamba/test_gated_delta_product.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd8027924d050f0
@@ -409,10 +409,10 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index bc44ee559ecf1302df6d468e58c362d8fa33c0e9..5771c84c245b70367ebc4b1a5fd199a91cc6320a 100644
+index 3b2248aa0f08d970b4d337ad8c75db948f6f7111..2e2c5dc05d0dc9481408b3a08320abfe5397452d 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
-@@ -283,6 +283,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
+@@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
          trust_remote_code=True,
          extras={"sft": "domyn/Domyn-Edge-SFT"},
      ),
@@ -1262,15 +1262,15 @@ index 0000000000000000000000000000000000000000..bf19f741b13aeb327d9d9087fff015a9
 +    marker = {"version": 1, "allocation": "quantization_allocation.json"}
 +    Dory2Config(fold_loop_conditioning=True, per_tensor_quantization=marker).validate()
 diff --git a/tests/v1/core/test_aux_objects.py b/tests/v1/core/test_aux_objects.py
-index 3f18183e0b5c0148d1ef8797be0c1d8f4945249c..c95c4b5290cdb37ca04946e060800b8560e58fbc 100644
+index 8fa9a76144aa25de6721ddb35052e0df2d7a4163..81c6b57b2a268edb8c3476bf8dbc4c369235f6cf 100644
 --- a/tests/v1/core/test_aux_objects.py
 +++ b/tests/v1/core/test_aux_objects.py
-@@ -13,11 +13,12 @@ import pytest
+@@ -12,11 +12,12 @@ import pytest
  import regex as re
  import torch
  from safetensors.numpy import save
 +from transformers import OPTConfig
- 
+
  from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
  from tests.v1.core.test_async_scheduler import PipelinedEngine
  from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
@@ -1279,7 +1279,7 @@ index 3f18183e0b5c0148d1ef8797be0c1d8f4945249c..c95c4b5290cdb37ca04946e060800b85
  from vllm.distributed.aux_output_connector import worker as aux_worker
  from vllm.distributed.aux_output_connector.connector import (
      AuxOutputConnectorMetadata,
-@@ -782,13 +783,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
+@@ -805,13 +806,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
      ],
  )
  def test_engine_core_checks_and_salts_object_requests(
@@ -1299,7 +1299,7 @@ index 3f18183e0b5c0148d1ef8797be0c1d8f4945249c..c95c4b5290cdb37ca04946e060800b85
              enable_return_routed_experts=enabled, object_key_prefix=key_prefix
          ),
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
-index b22207833997487ef84e523135fd6968d1ac3737..97016884016806425c69758f6011606bd3820a68 100644
+index 74e1245f77830eb7a6ccd5f56cf7a3819d261c06..67b61aa2bca69d906d51b3f1a4a76b27edd26c37 100644
 --- a/vllm/config/compilation.py
 +++ b/vllm/config/compilation.py
 @@ -960,6 +960,7 @@ class CompilationConfig:
@@ -2143,7 +2143,7 @@ index b745a87d132dd7a2f5eec82134087abaac2c041c..6b3e818e9e684d07e5b6cab7258ebd7f
 @@ -328,6 +328,34 @@ class MambaStateShapeCalculator:
              (2,),
          )
- 
+
 +    @classmethod
 +    def gated_delta_product_state_shape(
 +        cls,
@@ -4576,15 +4576,19 @@ index 0000000000000000000000000000000000000000..6de5dfabdcca3c6fe9d176c0a469976a
 +            loaded.add(name)
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index ad648b34ec155f2e99ea1c23c17f60f877a79349..f388a179097648a6f8548d5db43f443125666a5c 100644
+index 8cb780ac0d734863f1d8b87bcf7b80fa99034d6c..ac65d7e3b4a0484d98efe47c1c642155f921f10f 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
-@@ -100,2 +100,3 @@ _TEXT_GENERATION_MODELS = {
+@@ -97,6 +97,7 @@ _TEXT_GENERATION_MODELS = {
+     ),
+     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
      "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
 +    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
      "DoryForCausalLM": ("dory", "DoryForCausalLM"),
+     "EkaV1ForCausalLM": ("eka_v1", "EkaV1ForCausalLM"),
+     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index 8a04d2ed86bb7632e8aefb4f253d56b1f10ed52d..2ae7dd6ef01f54b174a28c5a301fde817cb5db8e 100644
+index db71dd1b6dc7958e981d781b3c6a7af97cd78288..2b0d2e706c281996437ee71b9a0ea2c872f54cdb 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
 @@ -193,6 +193,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
@@ -4593,10 +4597,10 @@ index 8a04d2ed86bb7632e8aefb4f253d56b1f10ed52d..2ae7dd6ef01f54b174a28c5a301fde81
      dory="DoryConfig",
 +    dory2="Dory2Config",
      dots3_note="Dots3NoteConfig",
+     eka_v1="EkaV1Config",
      ergo="ErgoConfig",
-     k3_dspark="K3DSparkConfig",
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
-index d70741e6e7d9edee0a3afff4d0a450fcb97e362c..03668c5e2fed7cc4d5008c1d6bf857bc271b8c4b 100644
+index a104021557fe514f377171601cf1a8d479e4278e..aeda8e96c99c315cfdfc50b7e7862a3cfc329a31 100644
 --- a/vllm/transformers_utils/configs/__init__.py
 +++ b/vllm/transformers_utils/configs/__init__.py
 @@ -31,6 +31,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
@@ -4607,7 +4611,7 @@ index d70741e6e7d9edee0a3afff4d0a450fcb97e362c..03668c5e2fed7cc4d5008c1d6bf857bc
      "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
      "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
      "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
-@@ -118,6 +119,7 @@ __all__ = [
+@@ -119,6 +120,7 @@ __all__ = [
      "DeepseekVLV2Config",
      "DeepseekV3Config",
      "DoryConfig",
@@ -4775,20 +4779,20 @@ index 0000000000000000000000000000000000000000..dfc65d32b8806dfa7e9aefb94e9a5b92
 +            return cache_salt
 +        return json.dumps((self.model_type, num_loops, cache_salt))
 diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
-index 9dc9ea9ba28768372b9e0ebad737b19197808bbd..85d690c87f7bbac4f5d367e9a762883676080eee 100644
+index 9ec66dadfeb47465358cd45eda7506daed029cf8..1a152e5002dbab860a00b9ec2f5b4f135f2fa8ce 100644
 --- a/vllm/v1/attention/backends/gdn_attn.py
 +++ b/vllm/v1/attention/backends/gdn_attn.py
 @@ -173,6 +173,9 @@ class GDNAttentionMetadata:
          None  # shape: [batch - num_spec_decodes + 1,]
      )
- 
+
 +    # Host query starts are valid for prefills; decode-only tensors may be padded.
 +    non_spec_query_start_loc_cpu: torch.Tensor | None = None
 +
      spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
      non_spec_state_indices_tensor: torch.Tensor | None = (
          None  # shape: [batch - num_spec_decodes,]
-@@ -871,6 +874,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+@@ -906,6 +909,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
              aiter_prefill_metadata=aiter_prefill_metadata,
              spec_query_start_loc=spec_query_start_loc,
              non_spec_query_start_loc=non_spec_query_start_loc,
@@ -4799,13 +4803,13 @@ index 9dc9ea9ba28768372b9e0ebad737b19197808bbd..85d690c87f7bbac4f5d367e9a7628836
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index fc26e5116d6b2fca96ccefebeefd8b4086a2902f..44715c20478ec2ce6af7ec40c394af4ac13cd3c4 100644
+index fc956a5f191170fb4f103397d18f2b98531bdda9..22310359bcc8e739bcf96288c3db4b7e7f604b02 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1328,6 +1328,17 @@ class EngineCore:
+@@ -1336,6 +1336,17 @@ class EngineCore:
                  warn_watermarking_override()
              params.watermarking = True
- 
+
 +        request_cache_salt = getattr(
 +            self.vllm_config.model_config.hf_config, "request_cache_salt", None
 +        )
@@ -4826,7 +4830,7 @@ index 805448ddcaf3a520a2902a9a5a57b4df64b5263e..4f357f26bcd2296407bae51278646979
 +++ b/vllm/v1/engine/input_processor.py
 @@ -192,6 +192,12 @@ class InputProcessor:
                  )
- 
+
              self.validate_logits_processors_params(params)
 +            request_cache_salt = getattr(
 +                self.model_config.hf_config, "request_cache_salt", None
@@ -4834,7 +4838,7 @@ index 805448ddcaf3a520a2902a9a5a57b4df64b5263e..4f357f26bcd2296407bae51278646979
 +            if request_cache_salt is not None:
 +                # Validate here for a useful frontend error; the engine salts once.
 +                request_cache_salt(params.extra_args, None)
- 
+
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
@@ -4855,7 +4859,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca4
 @@ -697,6 +701,13 @@ class ModelCudaGraphManager(CudaGraphManager):
              BatchExecutionDescriptor, dict[str, int]
          ] = {}
- 
+
 +    def init_breakable_cg_runner(
 +        self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
 +    ) -> None:
@@ -4875,9 +4879,9 @@ index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca4
          own_outputs = model_state.full_graph_returns_outputs()
          if self.use_breakable_cg:
 @@ -916,12 +928,22 @@ class ModelCudaGraphManager(CudaGraphManager):
- 
+
              return forward_fn
- 
+
 -        super().capture(create_forward_fn, progress_bar_desc)
 +        for variant in model_state.cudagraph_variants():
 +            model_state.cudagraph_variant = variant
@@ -4889,7 +4893,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..33af453bd7eb16496d97f8b66e194ca4
 +        for graphs in self.variant_graphs.values():
 +            graphs.clear()
 +        self.variant_graphs.clear()
- 
+
      def run_fullgraph(
          self, desc: BatchExecutionDescriptor
      ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
@@ -4917,10 +4921,10 @@ index a60d5a21c4abdb35b70540f22c279fcc49220313..e8e056cc42c15b6937e23a5ab828b67d
 +from collections.abc import Hashable
  from contextlib import nullcontext
  from typing import Any, ClassVar, cast
- 
+
 @@ -42,6 +43,12 @@ class ModelSpecificAttnMetadata:
- 
- 
+
+
  class ModelState(ABC):
 +    cudagraph_variant: Hashable = None
 +    """Forward topology selected by prepare_inputs or prepare_dummy_inputs."""
@@ -4930,4 +4934,4 @@ index a60d5a21c4abdb35b70540f22c279fcc49220313..e8e056cc42c15b6937e23a5ab828b67d
 +
      supports_prompt_embeds: ClassVar[bool] = False
      """Whether this state implements user-provided prompt embeddings."""
- 
+

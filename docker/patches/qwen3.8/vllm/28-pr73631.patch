@@ -1,13 +1,13 @@
 Subject: [PATCH] [PR #73631] Add CPU offloading support for Inkling2 Small on DGX Station
 Upstream-PR: https://github.com/vllm-project/vllm/pull/73631
-Upstream-Commit: 3951a3fa3737139696377661caca2376e1c87a8f
-Refresh-Base: d9a88ff0e777f1027fb7d7791121683f2971ae15
+Upstream-Commit: 77e85ff9c03da0babac95811192f84e09b25ea80
+Refresh-Base: 63e71198aabc0bede331cbc32fc7bbba9283d881
 
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index ba33447869ce9df0e5be8931bfef21a4fd751493..8d31487c11714b9210c788c566e6a574a57a71c7 100644
+index 3e0640160959516279d3e16086c8e45c0de8658d..a3a0c747e3153f79c10ce0c2eb5e3b6ad2292d6c 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
-@@ -693,6 +693,13 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
+@@ -694,6 +694,13 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
  | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
  | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
@@ -22,10 +22,10 @@ index ba33447869ce9df0e5be8931bfef21a4fd751493..8d31487c11714b9210c788c566e6a574
 
      Inkling 2 automatically selects Rubin-specific expert GEMM kernels on
 diff --git a/tests/models/inkling2/test_model.py b/tests/models/inkling2/test_model.py
-index e089ccef00fff8a4868e45b155f55e530502e896..7a802e203b1a835925cdb7d3af5ec93feb7c863e 100644
+index e089ccef00fff8a4868e45b155f55e530502e896..71ad207dd83a00150e60e403fba3c8b31eab0806 100644
 --- a/tests/models/inkling2/test_model.py
 +++ b/tests/models/inkling2/test_model.py
-@@ -495,6 +495,72 @@ def test_tiny_model_generates(
+@@ -495,6 +495,74 @@ def test_tiny_model_generates(
          assert 0 <= accepted <= drafted
 
 
@@ -71,9 +71,11 @@ index e089ccef00fff8a4868e45b155f55e530502e896..7a802e203b1a835925cdb7d3af5ec93f
 +        cpu_offload_params={"experts", "model"},
 +    )
 +    (offloaded,) = llm.apply_model(offloaded_params)
-+    assert any(name.endswith(".experts.w13_weight") for name in offloaded)
-+    assert any(name.endswith(".experts.w2_weight") for name in offloaded)
-+    assert all(".experts." in name for name in offloaded)
++    # The embedding offloader can match "model" in a fully qualified name.
++    decoder_offloaded = [name for name in offloaded if name.startswith("model.layers.")]
++    assert any(name.endswith(".experts.w13_weight") for name in decoder_offloaded)
++    assert any(name.endswith(".experts.w2_weight") for name in decoder_offloaded)
++    assert all(".experts." in name for name in decoder_offloaded), decoder_offloaded
 +    actual = llm.generate(prompts, sampling_params)[0].outputs[0]
 +    del llm
 +    cleanup_dist_env_and_memory()
