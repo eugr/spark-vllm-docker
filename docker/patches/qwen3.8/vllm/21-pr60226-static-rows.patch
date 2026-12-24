@@ -1,7 +1,7 @@
 Subject: [PATCH] Refresh checkpoint-quantized draft heads with prefix-row selection
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: 28c245c0f874c31e11b437503e94174446b1b361
-Refresh-Base: db6f004d7f6b3438aae17f4b006af7d11aa0d8e3
+Refresh-Base: 34925c2e8866429a2ab5d4492bf0107d240ca1d7
 
 Keep the existing explicit token-map path for the packaged Flash Next vocabulary.
 
@@ -927,7 +927,7 @@ index 26872b5609ef0ac9dd899e526499696bf4002df1..ce1712b46a9302f7c2364ef208dc7ffb
  
          self.make_empty_intermediate_tensors = (
 diff --git a/vllm/models/qwen3_5/nvidia/mtp.py b/vllm/models/qwen3_5/nvidia/mtp.py
-index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca79fb3d0e0 100644
+index 8e1277899d8e115757b8129a9226fa57910d6bbc..e6d13c90cfd00bd05ecb3197307101df79b0679c 100644
 --- a/vllm/models/qwen3_5/nvidia/mtp.py
 +++ b/vllm/models/qwen3_5/nvidia/mtp.py
 @@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
@@ -938,7 +938,7 @@ index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca7
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
  from vllm.model_executor.layers.vocab_parallel_embedding import (
-@@ -188,6 +189,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -189,6 +190,13 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
              self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -952,7 +952,7 @@ index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca7
  
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
-@@ -243,7 +251,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -244,7 +252,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          hidden_states: torch.Tensor,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | None:
@@ -961,19 +961,19 @@ index 725806f2e5ebe7ff96d1c99d945eaea5f5d7109f..9d1163f4e02923fa69fa7c02a878dca7
  
      def get_top_tokens(
          self,
-@@ -270,7 +278,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -275,7 +283,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                  yield name, weight
  
          loader = AutoWeightsLoader(self)
--        return loader.load_weights(remap_weight_names(weights))
-+        return loader.load_weights(
+-        loaded_params = loader.load_weights(remap_weight_names(weights))
++        loaded_params = loader.load_weights(
 +            self.draft_vocab.keep_head_weights(
 +                remap_weight_names(weights), self.lm_head
 +            )
 +        )
- 
- 
- class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):
+         # A weight update may send the MTP weights in another call.
+         if num_mtp_weights == 0 and not weight_update_active():
+             raise ValueError(
 diff --git a/vllm/utils/flashinfer.py b/vllm/utils/flashinfer.py
 index ba26720d2e4c5bc3fe02de81b6950425ba07dfef..e0c352cac9b7f055df1e0e438e0a7887780eba64 100644
 --- a/vllm/utils/flashinfer.py

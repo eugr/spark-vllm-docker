@@ -6,7 +6,7 @@ Upstream-Commit: 8056937db4e2266f3ef9cfb99c6a98e843f652f3
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: b3e873624f0665299a3f901a8df38ad40e10ad8d
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: db6f004d7f6b3438aae17f4b006af7d11aa0d8e3
+Refresh-Base: 34925c2e8866429a2ab5d4492bf0107d240ca1d7
 
 Combine the latest sparse draft API with #60226 checkpoint-quantized heads.
 Use draft_lm_head_quantization, a fixed rank-256 scorer and TP=1 validation.
@@ -1779,7 +1779,7 @@ index b959838242320113869698767e402b3fef2c2d32..9fb40107a31208085daa7043ac075b94
      def combine_hidden_states(
          self,
 diff --git a/vllm/model_executor/models/qwen3_5_mtp.py b/vllm/model_executor/models/qwen3_5_mtp.py
-index 86a9366dd28f41e94b078136e08454a3fcb283a2..26872b5609ef0ac9dd899e526499696bf4002df1 100644
+index 72c3749b3e4a61b66bfbd841b46d1f88cd7952ce..77a0f6a30a7caa0e1c5e9c19c8dd4eedbd29b8af 100644
 --- a/vllm/model_executor/models/qwen3_5_mtp.py
 +++ b/vllm/model_executor/models/qwen3_5_mtp.py
 @@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
@@ -1790,7 +1790,7 @@ index 86a9366dd28f41e94b078136e08454a3fcb283a2..26872b5609ef0ac9dd899e526499696b
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
  from vllm.model_executor.layers.vocab_parallel_embedding import (
-@@ -221,6 +222,12 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -222,6 +223,12 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
              self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -1803,7 +1803,7 @@ index 86a9366dd28f41e94b078136e08454a3fcb283a2..26872b5609ef0ac9dd899e526499696b
  
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
-@@ -276,7 +283,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -277,7 +284,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
          hidden_states: torch.Tensor,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | None:
@@ -1812,19 +1812,17 @@ index 86a9366dd28f41e94b078136e08454a3fcb283a2..26872b5609ef0ac9dd899e526499696b
  
      def get_top_tokens(
          self,
-@@ -303,7 +310,11 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+@@ -308,7 +315,9 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                  yield name, weight
  
          loader = AutoWeightsLoader(self)
--        return loader.load_weights(remap_weight_names(weights))
-+        return loader.load_weights(
-+            self.draft_vocab.keep_head_weights(
-+                remap_weight_names(weights), self.lm_head
-+            )
+-        loaded_params = loader.load_weights(remap_weight_names(weights))
++        loaded_params = loader.load_weights(
++            self.draft_vocab.keep_head_weights(remap_weight_names(weights), self.lm_head)
 +        )
- 
- 
- class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):
+         # A weight update may send the MTP weights in another call.
+         if num_mtp_weights == 0 and not weight_update_active():
+             raise ValueError(
 diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
 index f3e9e93946d07a24ae8a44e2ef69b0977525204d..c9114c86bbae932ae5bbe6d7e4ee052f22cbe2e9 100644
 --- a/vllm/model_executor/models/qwen3_dflash.py

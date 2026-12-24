@@ -117,9 +117,17 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+On vLLM `34925c2e8866429a2ab5d4492bf0107d240ca1d7`, patches 03 and 21
+filter sparse-head weights inside the Qwen3.5 MTP loaders and preserve the
+upstream missing-MTP-weight check and its weight-update exemption. Patch 04
+observes either precomputed or model-produced logits before sampling. Inkling
+PR #73631 rebased to `ffcda4ad10b8123b910397171110204a7544374a` with the
+same integrated changes. The remaining vendored heads match their recorded
+revisions, including FlashInfer #5943 on `7a651a1fefde573bf38eaef273a73d1f09815ef4`.
+
 On vLLM `63e71198aabc0bede331cbc32fc7bbba9283d881`, patch 22 preserves
 the Eka entries beside Dory2 in the config registry and supported-model table.
-Patch 28 tracks #73631 at `77e85ff9c03da0babac95811192f84e09b25ea80`.
+Patch 28 tracked #73631 at `77e85ff9c03da0babac95811192f84e09b25ea80`.
 Its regression test checks expert-only offload within decoder layers so an
 offloaded embedding can coexist with the selected experts.
 

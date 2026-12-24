@@ -1437,7 +1437,7 @@ class PatchSeriesTests(unittest.TestCase):
         torch.testing.assert_close(
             model.draft_vocab.get_top_tokens(head, hidden), logits.argmax(dim=-1))
 
-    def test_confidence_stop_preserves_watermarked_and_sharded_sampling(self):
+    def test_confidence_stop_preserves_watermarked_and_row_mapped_sampling(self):
         _, updated = self.apply_upstream_excerpt(
             "04-pr60068.patch",
             "vllm/v1/worker/gpu/spec_decode/speculator.py",
@@ -1464,6 +1464,7 @@ class PatchSeriesTests(unittest.TestCase):
                         return route
 
                     sampler = Mock(side_effect=sample)
+                    namespace["greedy_argmax"] = lambda values: values.argmax(dim=-1)
                     namespace["gumbel_sample"] = sampler
                     confidence = Mock(side_effect=lambda values, step: events.append(
                         ("confidence", list(values), step)
@@ -1478,10 +1479,10 @@ class PatchSeriesTests(unittest.TestCase):
                     )
                     speculator.compute_draft_logits = Mock(return_value=logits)
                     speculator.use_fp64_gumbel = True
-                    speculator.draft_logits_num_shards = 3
-                    speculator.draft_logits_shard_idx = 1
                     speculator._maybe_predict_acceptance = Mock()
-                    cache = None if route == "greedy" else object()
+                    cache = None if route == "greedy" else SimpleNamespace(
+                        values=object(), row_mapping=object()
+                    )
                     result = speculator.sample_draft(
                         "hidden", "positions", "indices", "temperature", "seeds",
                         2, cache, spec_step_idx=1, num_steps=2,
@@ -1499,14 +1500,13 @@ class PatchSeriesTests(unittest.TestCase):
                         self.assertEqual(logits.argmax_dim, -1)
                     else:
                         kwargs = sampler.call_args.kwargs
-                        self.assertIs(kwargs["logits_cache"], cache)
+                        self.assertIs(kwargs["logits_cache"], cache.values)
                         self.assertEqual(kwargs["logits_cache_col"], 2)
                         self.assertTrue(kwargs["apply_temperature"])
                         if route == "watermark":
                             self.assertEqual(kwargs["num_steps"], 2)
                         else:
-                            self.assertEqual(kwargs["logits_cache_num_shards"], 3)
-                            self.assertEqual(kwargs["logits_cache_shard_idx"], 1)
+                            self.assertIs(kwargs["logits_cache_row_mapping"], cache.row_mapping)
 
         speculator.use_local_argmax_reduction = True
         speculator.confidence_stop = None
@@ -1516,6 +1516,13 @@ class PatchSeriesTests(unittest.TestCase):
             "hidden", None, None, None, None, 0, None, spec_step_idx=2,
         ), "local")
         speculator.get_draft_top_tokens.assert_called_once_with("hidden", 2)
+        speculator.compute_draft_logits.assert_not_called()
+
+        speculator.confidence_stop = SimpleNamespace(update=Mock())
+        self.assertEqual(speculator.sample_draft(
+            logits, None, None, None, None, 2, None, logits_as_input=True,
+        ), "greedy")
+        speculator.confidence_stop.update.assert_called_once_with(logits, 2)
         speculator.compute_draft_logits.assert_not_called()
 
     def test_confidence_stop_disables_fused_decode_after_metadata_refactor(self):

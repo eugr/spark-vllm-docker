@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #60068] [MRV2][Spec Decode] Opt-in confidence stop for auto
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60068
 Upstream-Commit: 8ae78ccaf8825b3e55ab014e282c769902ca198c
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: 34925c2e8866429a2ab5d4492bf0107d240ca1d7
 
 Preserve both quantized draft-head and adaptive-depth documentation/tests.
 Use #60692's supports_decode_metadata_update API; confidence stopping
@@ -661,7 +661,7 @@ index 0000000000000000000000000000000000000000..ac762b2b38c4c38d815c16befbc8b7b0
 +        self._resolve_pending()
 +        return self._num_drafts_np[slots]
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
-index 8ce2229fcdee99dbcdd4938454c40171bf966d92..7e776235287c5556f8233910d4dd94c3cfee69d9 100644
+index f8fb6e36948ba92b5940e7199a286b5fc0b6ba1d..fa638d6b5c2e0c3c9f86db7f01a7fa5c172e17c7 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
 @@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -672,7 +672,7 @@ index 8ce2229fcdee99dbcdd4938454c40171bf966d92..7e776235287c5556f8233910d4dd94c3
  from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
  from vllm.v1.worker.utils import (
      AttentionGroup,
-@@ -166,6 +167,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -167,6 +168,7 @@ class DraftModelSpeculator(BaseSpeculator):
      # Draft prefill runs on the target's batch, so it can reuse the target
      # forward's attention metadata. Otherwise the drafter rebuilds it.
      can_reuse_target_attn_metadata: bool = True
@@ -680,7 +680,7 @@ index 8ce2229fcdee99dbcdd4938454c40171bf966d92..7e776235287c5556f8233910d4dd94c3
 
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
          assert vllm_config.speculative_config is not None
-@@ -277,6 +279,18 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -280,6 +282,18 @@ class DraftModelSpeculator(BaseSpeculator):
                  watermark_config.deduplicate_contexts_max_history,
              )
 
@@ -699,10 +699,10 @@ index 8ce2229fcdee99dbcdd4938454c40171bf966d92..7e776235287c5556f8233910d4dd94c3
          self.supports_mm_inputs = False
          self.pcp_manager: PCPManager | None = None
          # Whether every draft attention builder can refresh its decode metadata
-@@ -623,6 +637,9 @@ class DraftModelSpeculator(BaseSpeculator):
-             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
-
-         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+@@ -643,6 +657,9 @@ class DraftModelSpeculator(BaseSpeculator):
+             if logits_as_input
+             else self.compute_draft_logits(hidden_states, spec_step_idx)
+         )
 +        if self.confidence_stop is not None:
 +            # Before sampling, which may scale the logits in place.
 +            self.confidence_stop.update(logits, draft_step)
