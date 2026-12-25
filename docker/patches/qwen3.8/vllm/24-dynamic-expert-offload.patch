@@ -4,7 +4,7 @@ Source: https://github.com/dbotwinick/vllm/tree/e057d5aa1b1f35761386117435a5047c
 Source-Base: 1bafc737293f1bc52ae1240cf8eb6cc93c986138
 Source-Patch: reduced-stack-20261217/integrated.patch
 Source-SHA256: 3f93d31317ec311c02c93645c0d3ede3978dd77d2e6ac8e29c1207c51d1fd40a
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: c5b74da384abfc251e8472605dcab28e061c82f4
 SPDX-License-Identifier: Apache-2.0
 
 Includes the community work from vLLM #62060, #66372, #66374 and #70555
@@ -3525,7 +3525,7 @@ index 0000000000000000000000000000000000000000..b86f46690011cc0fb35a81bcf7b6bd6b
 +            budget[rank_of[a]] -= 1
 +            budget[rank_of[b]] -= 1
 diff --git a/vllm/distributed/eplb/rebalance_execute.py b/vllm/distributed/eplb/rebalance_execute.py
-index c8e4e1cd1bcfaf2dfa07066496b0c73c1f0db09c..9ebe23d7a59de48279c6bb86eae62d8a6609257c 100644
+index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315a90950c4 100644
 --- a/vllm/distributed/eplb/rebalance_execute.py
 +++ b/vllm/distributed/eplb/rebalance_execute.py
 @@ -14,6 +14,10 @@ from torch.distributed import ProcessGroup, all_gather
@@ -3722,13 +3722,15 @@ index c8e4e1cd1bcfaf2dfa07066496b0c73c1f0db09c..9ebe23d7a59de48279c6bb86eae62d8a
      expert_buffer: Sequence[torch.Tensor],
      ep_group: ProcessGroup,
      communicator: EplbCommunicator,
-@@ -763,12 +815,13 @@ def rearrange_expert_weights_inplace(
+@@ -763,6 +815,7 @@ def rearrange_expert_weights_inplace(
              # Reserve NCCL communication buffers via a dummy all_gather, reusing
              # the pre-allocated expert_buffer to avoid a duplicate full-layer
              # allocation during profiling.
 +            num_rows = min(expert_buffer[0].shape[0], num_local_physical_experts)
              for weight, buffer in zip(first_layer_weights, expert_buffer):
                  dummy_recv_buffer = [buffer for _ in range(ep_size)]
+                 # Only this EP group: other PP stages may hold a different
+@@ -770,7 +823,7 @@ def rearrange_expert_weights_inplace(
                  torch.distributed.barrier(group=ep_group)
                  all_gather(
                      dummy_recv_buffer,

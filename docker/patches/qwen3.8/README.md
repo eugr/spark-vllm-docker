@@ -117,6 +117,12 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+On vLLM `c5b74da384abfc251e8472605dcab28e061c82f4`, patch 22 inserts
+the Dory2 jobs after the expanded ROCm tests. Patch 24 retains the EP-group
+profiling barrier and the bounded staging rows for offloaded weights.
+Inkling PR #73631 merged main at `ed780bdfef6f5b7694151d7d20591d9344613e47`.
+Its offload changes are identical. The other vendored PR heads are unchanged.
+
 On vLLM `34925c2e8866429a2ab5d4492bf0107d240ca1d7`, patches 03 and 21
 filter sparse-head weights inside the Qwen3.5 MTP loaders and preserve the
 upstream missing-MTP-weight check and its weight-update exemption. Patch 04

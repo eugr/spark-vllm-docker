@@ -2,17 +2,17 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 63e71198aabc0bede331cbc32fc7bbba9283d881
+Refresh-Base: c5b74da384abfc251e8472605dcab28e061c82f4
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index e85c565eb152d0454b21523f42129a54b0b378f1..808b8f436646d8d75142aea5c31d5b50c0741748 100644
+index 0a648b454c7cbbbb1f44489d5ed1f0482d511774..6cfb063f4fef1d2f0f2c4945e928952a35c4b106 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
 @@ -268,6 +268,34 @@ steps:
-       - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
-       - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
+         tests/models/ergo/test_amd_kernels_routes.py
+       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
 
 +- label: ":nvidia: (H100) Dory2.0 inference"
 +  key: dory2-inference
