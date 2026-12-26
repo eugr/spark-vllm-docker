@@ -31,4 +31,4 @@ command: |
     --tool-call-parser qwen4 \
     --enable-auto-tool-choice \
     --compilation-config '{{"cudagraph_mode":"FULL_AND_PIECEWISE"}}' \
-    --speculative-config '{{"method":"mtp","num_speculative_tokens":3}}'
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4"}}'
