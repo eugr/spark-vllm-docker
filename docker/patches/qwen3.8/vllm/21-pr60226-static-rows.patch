@@ -1,7 +1,7 @@
 Subject: [PATCH] Refresh checkpoint-quantized draft heads with prefix-row selection
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60226
 Upstream-Commit: 28c245c0f874c31e11b437503e94174446b1b361
-Refresh-Base: 34925c2e8866429a2ab5d4492bf0107d240ca1d7
+Refresh-Base: 8215411643d993d06e1fbcc9b0806f58b68cdfef
 
 Keep the existing explicit token-map path for the packaged Flash Next vocabulary.
 
@@ -659,10 +659,10 @@ index 921f97413097e0aff9766d26f8ccbde71a203f99..4d3ee621c98acf5813f8a8182488c2c3
      eos_ids: list[int] = []
      for eos in (
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
-index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad55d222fc 100644
+index 9c18763fcaeb98eaafc2a9c3c5db1beb8cebc3d3..559eb817e557eaaf014f96ddb9371aa322bbeab0 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
-@@ -5,12 +5,14 @@ linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
+@@ -5,25 +5,36 @@ linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
  drafters."""
  
  from abc import abstractmethod
@@ -676,14 +676,17 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
 +import torch.nn.functional as F
  from torch.nn import Module, Parameter
  
- from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
-@@ -19,10 +21,19 @@ from vllm.model_executor.kernels.linear import (
+-from vllm.config.quantization import QuantSpec
++from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+ from vllm.logger import init_logger
+ from vllm.model_executor.kernels.linear import (
      MPLinearKernel,
      MPLinearLayerConfig,
      choose_mp_linear_kernel,
 +    init_nvfp4_linear_kernel,
  )
  from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+ from vllm.model_executor.layers.quantization import get_quantization_config
  from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 -from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 +from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
@@ -698,7 +701,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
  from vllm.model_executor.layers.vocab_parallel_embedding import (
      DEFAULT_VOCAB_PADDING_SIZE,
      ParallelLMHead,
-@@ -258,6 +269,54 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
+@@ -259,6 +270,54 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
          return self.kernel.apply_weights(layer, x, bias)
  
  
@@ -753,7 +756,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
  def lm_head_quant_config(quantization: QuantSpec) -> "OnlineQuantizationConfig":
      """The quantization config of a drafter lm_head built outside the model's
      own config: a copy of the target lm_head, or a head the drafter builds."""
-@@ -278,7 +337,7 @@ def lm_head_padding_size(tp_size: int) -> int:
+@@ -282,7 +341,7 @@ def lm_head_padding_size(tp_size: int) -> int:
  def _quantize_copy(
      lm_head: VocabParallelEmbedding,
      quantization: QuantSpec,
@@ -762,7 +765,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
  ) -> ParallelLMHead:
      if (
          not isinstance(
-@@ -291,16 +350,20 @@ def _quantize_copy(
+@@ -295,16 +354,20 @@ def _quantize_copy(
              "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
              "without bias."
          )
@@ -788,7 +791,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
              lm_head.embedding_dim,
              params_dtype=dtype,
              org_num_embeddings=org_rows,
-@@ -308,13 +371,16 @@ def _quantize_copy(
+@@ -312,13 +375,16 @@ def _quantize_copy(
              prefix=lm_head.prefix,
              disable_tp=lm_head.disable_tp,
              quant_config=lm_head_quant_config(quantization),
@@ -810,7 +813,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
      head.weight = ModelWeightParameter(
          data=weight,
          input_dim=1,
-@@ -333,14 +399,16 @@ def _quantize_copy(
+@@ -337,14 +403,16 @@ def _quantize_copy(
  # Each quantized copy maps to the head and rows it is derived from. Weak keys,
  # and no module attribute, so the copy never owns the source as a submodule.
  _SOURCES: WeakKeyDictionary[
@@ -829,7 +832,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
  ) -> ParallelLMHead:
      """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
  
-@@ -348,14 +416,22 @@ def quantized_lm_head_copy(
+@@ -352,14 +420,22 @@ def quantized_lm_head_copy(
      is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
      changes.
  
@@ -856,7 +859,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
      logger.info(
          "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
          head.output_size_per_partition,
-@@ -366,20 +442,39 @@ def quantized_lm_head_copy(
+@@ -370,20 +446,39 @@ def quantized_lm_head_copy(
      return head
  
  
@@ -904,7 +907,7 @@ index b8d64e7a52c4350b5849190f82a95d921f9eed48..f2ce5159d7681587b5471c658d7f50ad
  
  
  # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.
-@@ -396,7 +491,6 @@ def share_source_lm_heads(model: Module) -> None:
+@@ -400,7 +495,6 @@ def share_source_lm_heads(model: Module) -> None:
          (module, name, child)
          for module in model.modules()
          for name, child in module.named_children()
