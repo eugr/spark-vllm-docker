@@ -117,6 +117,13 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+The complete regular series applies to vLLM
+`5c813964f5b4ae3af9e400d179b79ffe219f0afe` and FlashInfer
+`7a651a1fefde573bf38eaef273a73d1f09815ef4`. All 15 vendored PR heads
+match the recorded revisions, including the #60226 follow-up in patch 21.
+The closed, unmerged #54912, #59021 and #60646 backports still apply.
+The regular Dockerfile source patchers and CUTLASS DSL pin pass on these trees.
+
 On vLLM `c5b74da384abfc251e8472605dcab28e061c82f4`, patch 22 inserts
 the Dory2 jobs after the expanded ROCm tests. Patch 24 retains the EP-group
 profiling barrier and the bounded staging rows for offloaded weights.
