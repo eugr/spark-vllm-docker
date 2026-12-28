@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #66906] [Perf][MLA][DCP] Gather prefill queries before late
 Upstream-PR: https://github.com/vllm-project/vllm/pull/66906
 Upstream-Commit: 517ec5a29259ba06ec7986dc933ef0182667e8ec
 Integration-Base: 341b2b31f3219701e6f309426b481e5e13a6ad7e
-Refresh-Base: 81d0c4e40c4821867615da73379c7624d2ea66b6
+Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
 
 diff --git a/.buildkite/test_areas/distributed.yaml b/.buildkite/test_areas/distributed.yaml
 index a793d80a9dcd7f315010d33979d28262a2ead1a2..a64672d963a952e9f53158fd266ccc0395c98226 100644
@@ -17,13 +17,13 @@ index a793d80a9dcd7f315010d33979d28262a2ead1a2..a64672d963a952e9f53158fd266ccc03
    mirror:
      amd:
 diff --git a/docs/serving/context_parallel_deployment.md b/docs/serving/context_parallel_deployment.md
-index 337812d76cf110309f702cb7462d75074cfc6b74..a55118aff985f71e8ccc77a72123636dafc62c9d 100644
+index e8638cf67b5ecfb34cb6343fc748a39f35ca04b2..f2831f80b11835f8ea7ceb480c8fad790488f826 100644
 --- a/docs/serving/context_parallel_deployment.md
 +++ b/docs/serving/context_parallel_deployment.md
-@@ -139,6 +139,38 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
-     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
-     - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
- 
+@@ -167,6 +167,38 @@ Support for group overrides depends on the model and attention backend. Startup
+ | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
+ | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
+
 +### Gather MLA queries before latent expansion
 +
 +For MLA backends that use the absorbed MQA path for prefill, DCP normally gathers
@@ -57,14 +57,14 @@ index 337812d76cf110309f702cb7462d75074cfc6b74..a55118aff985f71e8ccc77a72123636d
 +the threshold on the intended hardware and workload.
 +
  ## CLI options
- 
+
  The flags below control context-parallel sizing, KV interleaving, and DCP communication:
 diff --git a/tests/distributed/test_mla_query_gather.py b/tests/distributed/test_mla_query_gather.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..69676b457c229dc80d1c40fcd17b7c22134b66ce
+index 0000000000000000000000000000000000000000..55e8446c529f57d53d350330850c26cbeb6c0d21
 --- /dev/null
 +++ b/tests/distributed/test_mla_query_gather.py
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,234 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Query-gather ordering, using real MLA layers and distributed groups."""
@@ -133,7 +133,11 @@ index 0000000000000000000000000000000000000000..69676b457c229dc80d1c40fcd17b7c22
 +
 +
 +def _query_tensor(query):
-+    return torch.cat(query, dim=-1) if isinstance(query, tuple) else query
++    # Mirror the backend gather for projections that still contain local heads.
++    result = torch.cat(query, dim=-1) if isinstance(query, tuple) else query
++    if result.shape[1] == 8 and get_dcp_group().world_size > 1:
++        return get_dcp_group().all_gather(result, dim=1)
++    return result
 +
 +
 +def _check_prepared_query(config, rank, world_size):
@@ -302,7 +306,7 @@ index eb171e4c736d4fa073ea4d2030e28572ccf35bf0..cb623d685380570fa690a4dd959424ff
 @@ -181,6 +181,14 @@ class AttentionConfig:
      When False (default), pure prefill batches use forward_mha when implemented.
      Set to True to always use the MQA path."""
- 
+
 +    mla_dcp_query_gather_min_tokens: int = Field(default=0, ge=0)
 +    """Gather MLA queries before their latent projection for MQA batches of at
 +    least this size under DCP. Zero (default) disables this optimization. It
@@ -315,18 +319,19 @@ index eb171e4c736d4fa073ea4d2030e28572ccf35bf0..cb623d685380570fa690a4dd959424ff
      """Sparse MLA prefill workspace size, in multiples of `max_model_len`.
      FlashMLA sparse gathers a prefill step's context KV into this workspace and
 diff --git a/vllm/model_executor/layers/attention/mla_attention.py b/vllm/model_executor/layers/attention/mla_attention.py
-index 4b30893da7747e50af767be5ab70d0fff62911c3..76923e87369b0a24a7b11f3f1031e2923d119021 100644
+index 9351ef8f04f6f1c0407abcbf4e51ac13f13968c3..82b63ed4905acbe1b3f7b245afefaa090bc36b66 100644
 --- a/vllm/model_executor/layers/attention/mla_attention.py
 +++ b/vllm/model_executor/layers/attention/mla_attention.py
-@@ -831,6 +831,25 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+@@ -881,6 +881,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
              )
          )
- 
+
 +        self.dcp_query_gather_min_tokens = 0
 +        if (
 +            self.dcp_manager is not None
 +            and not self.use_pcp
 +            and self.q_pad_num_heads is None
++            and not hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
 +            and not self.is_amx_bmm_enabled
 +            and not self.is_aiter_triton_fp4_bmm_enabled
 +            and not self.is_aiter_triton_fp8_bmm_enabled
@@ -344,7 +349,15 @@ index 4b30893da7747e50af767be5ab70d0fff62911c3..76923e87369b0a24a7b11f3f1031e292
          # Attributes for forward_impl method
          self._vllm_config = get_current_vllm_config()
          self._chunked_prefill_workspace_size: int | None = None
-@@ -1407,7 +1426,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+@@ -1294,6 +1314,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+                 mqa_q = self._prepare_mqa_query(
+                     q[:num_mqa_tokens],
+                     qrep_decode=False,
++                    allow_narrow_gather=getattr(attn_metadata, "shardq", None) is None,
+                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
+                 )
+
+@@ -1474,7 +1495,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
              return None
          if self.impl.dcp_world_size > 1:
              assert self.dcp_manager is not None
@@ -357,12 +370,19 @@ index 4b30893da7747e50af767be5ab70d0fff62911c3..76923e87369b0a24a7b11f3f1031e292
                  return None
              # DCP ShardQ steps do not gather the query.
              if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
-@@ -1446,6 +1469,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
-     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-         """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+@@ -1544,9 +1569,23 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+         mqa_q: torch.Tensor,
+         qrep_decode: bool,
+         fused_q_heads: int | None = None,
++        *,
++        allow_narrow_gather: bool = True,
+     ) -> _MQAQuery:
+         """Absorb the MQA query."""
          fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
 +        if (
-+            not qrep_decode
++            allow_narrow_gather
++            and not qrep_decode
++            and fused_q_heads is None
 +            and self.dcp_query_gather_min_tokens > 0
 +            and mqa_q.shape[0] >= self.dcp_query_gather_min_tokens
 +        ):
@@ -374,7 +394,7 @@ index 4b30893da7747e50af767be5ab70d0fff62911c3..76923e87369b0a24a7b11f3f1031e292
          mqa_q_nope, mqa_q_pe = mqa_q.split(
              [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
          )
-@@ -1680,7 +1713,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
+@@ -1764,7 +1803,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
              replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
              # Convert from (L, N, P) to (N, P, L)
              replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))

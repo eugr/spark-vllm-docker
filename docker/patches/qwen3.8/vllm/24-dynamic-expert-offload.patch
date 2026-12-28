@@ -4,7 +4,7 @@ Source: https://github.com/dbotwinick/vllm/tree/e057d5aa1b1f35761386117435a5047c
 Source-Base: 1bafc737293f1bc52ae1240cf8eb6cc93c986138
 Source-Patch: reduced-stack-20261217/integrated.patch
 Source-SHA256: 3f93d31317ec311c02c93645c0d3ede3978dd77d2e6ac8e29c1207c51d1fd40a
-Refresh-Base: c5b74da384abfc251e8472605dcab28e061c82f4
+Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
 SPDX-License-Identifier: Apache-2.0
 
 Includes the community work from vLLM #62060, #66372, #66374 and #70555
@@ -2225,18 +2225,18 @@ index 0000000000000000000000000000000000000000..6c75fecd91bec605d8b49191b5647ece
 +    )
 +    assert not all(_write_on_compute_then_step(dev, seed) for seed in range(30))
 diff --git a/tests/test_config.py b/tests/test_config.py
-index 5e0ea29f2f810275a2cfb884ab0ddfe642d42ed0..0ab10429561ea353d81bfcd894ff0b038b1170fd 100644
+index a70aab37cd9050a5e55c6c2e68e7aa3466d2f450..ca31cf0762cb9ee333a3d67171676a981782d730 100644
 --- a/tests/test_config.py
 +++ b/tests/test_config.py
-@@ -51,6 +51,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
- from vllm.config.kernel import IrOpPriorityConfig
+@@ -55,6 +55,7 @@ from vllm.config.kernel import IrOpPriorityConfig
  from vllm.config.load import LoadConfig
  from vllm.config.mamba import MambaBackendEnum
+ from vllm.config.parallel import GroupParallelConfig
 +from vllm.config.offload import OffloadConfig, UVAOffloadConfig
  from vllm.config.profiler import ProfilerConfig
  from vllm.config.quantization import QuantizationConfigArgs
  from vllm.config.speculative import _validate_qwen3_omni_dspark
-@@ -3501,6 +3502,11 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
+@@ -3685,6 +3686,11 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
      assert target_parallel_config.eplb_config.initial_placement == plan
 
 
@@ -2248,7 +2248,7 @@ index 5e0ea29f2f810275a2cfb884ab0ddfe642d42ed0..0ab10429561ea353d81bfcd894ff0b03
  def test_initial_placement_rejects_other_placement_strategy(
      monkeypatch: pytest.MonkeyPatch,
  ):
-@@ -3851,6 +3857,43 @@ def test_dspark_draft_eplb_can_be_disabled(
+@@ -4035,6 +4041,43 @@ def test_dspark_draft_eplb_can_be_disabled(
      assert target_parallel_config.eplb_config.initial_placement == plan
 
 

@@ -117,6 +117,22 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+On vLLM `cd4d2f7007a51d0cfddfa36991c46c166edb8b8d` and FlashInfer
+`5faa8cd5045ca6ba7f0dc0949797a492153a2f17`, the regular series contains
+21 vLLM patches and two FlashInfer patches. PR #73631 merged main into its
+branch at `eb636911225389deeb3d2a27ed9b0ea3361c6421`. Its Inkling
+implementation, guide changes and regression test are unchanged. The other
+14 vendored PR revisions match the recorded heads, including the patch 21
+follow-up for #60226. The closed #54912, #59021 and #60646 backports remain
+necessary. Both default preset PR lists are empty.
+
+Patch 04 preserves the draft model's parallel configuration. Patch 19 keeps
+the upstream parallelism-group guide and gathers narrow MLA queries only
+on compatible paths. Its distributed test compares queries after gathering
+the local heads. Patch 22 applies Dory2's model salt before the upstream
+auxiliary-output window checks. Patch 24 retains the group configuration
+tests alongside the expert-offload tests.
+
 The complete regular series applies to vLLM
 `5c813964f5b4ae3af9e400d179b79ffe219f0afe` and FlashInfer
 `7a651a1fefde573bf38eaef273a73d1f09815ef4`. All 15 vendored PR heads

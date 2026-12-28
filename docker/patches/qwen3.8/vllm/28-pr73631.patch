@@ -1,7 +1,7 @@
 Subject: [PATCH] [PR #73631] Add CPU offloading support for Inkling2 Small on DGX Station
 Upstream-PR: https://github.com/vllm-project/vllm/pull/73631
-Upstream-Commit: ed780bdfef6f5b7694151d7d20591d9344613e47
-Refresh-Base: c5b74da384abfc251e8472605dcab28e061c82f4
+Upstream-Commit: eb636911225389deeb3d2a27ed9b0ea3361c6421
+Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
 
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
 index 3e0640160959516279d3e16086c8e45c0de8658d..a3a0c747e3153f79c10ce0c2eb5e3b6ad2292d6c 100644

@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #60068] [MRV2][Spec Decode] Opt-in confidence stop for auto
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60068
 Upstream-Commit: 8ae78ccaf8825b3e55ab014e282c769902ca198c
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 34925c2e8866429a2ab5d4492bf0107d240ca1d7
+Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
 
 Preserve both quantized draft-head and adaptive-depth documentation/tests.
 Use #60692's supports_decode_metadata_update API; confidence stopping
@@ -394,7 +394,7 @@ index ff727dfd..91609619 100644
 @@ -1280,6 +1297,42 @@ class VllmConfig:
          )
          speculative_config.num_speculative_tokens_per_batch_size = None
- 
+
 +    def _verify_draft_confidence_threshold(self) -> None:
 +        spec = self.speculative_config
 +        if spec is None or spec.draft_confidence_threshold is None:
@@ -436,10 +436,10 @@ index ff727dfd..91609619 100644
      ) -> None:
 @@ -2090,6 +2143,7 @@ class VllmConfig:
              cc.custom_ops.append("+rotary_embedding")
- 
+
          self._maybe_disable_dynamic_sd_for_data_parallel()
 +        self._verify_draft_confidence_threshold()
- 
+
          if (
              self.attention_config.sparse_mla_prefill_workspace_factor is None
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
@@ -661,7 +661,7 @@ index 0000000000000000000000000000000000000000..ac762b2b38c4c38d815c16befbc8b7b0
 +        self._resolve_pending()
 +        return self._num_drafts_np[slots]
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
-index f8fb6e36948ba92b5940e7199a286b5fc0b6ba1d..fa638d6b5c2e0c3c9f86db7f01a7fa5c172e17c7 100644
+index 9ad81e0a0c1e5558d97b99f11e3f20438120592a..852e379aad554b6ebb93f5f45ac35969f4ede9e8 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
 @@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -670,17 +670,17 @@ index f8fb6e36948ba92b5940e7199a286b5fc0b6ba1d..fa638d6b5c2e0c3c9f86db7f01a7fa5c
  )
 +from vllm.v1.worker.gpu.spec_decode.confidence_stop import DraftConfidenceStop
  from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+ from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
  from vllm.v1.worker.utils import (
-     AttentionGroup,
-@@ -167,6 +168,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -168,6 +169,7 @@ class DraftModelSpeculator(BaseSpeculator):
      # Draft prefill runs on the target's batch, so it can reuse the target
      # forward's attention metadata. Otherwise the drafter rebuilds it.
      can_reuse_target_attn_metadata: bool = True
 +    confidence_stop: DraftConfidenceStop | None = None
 
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
-         assert vllm_config.speculative_config is not None
-@@ -280,6 +282,18 @@ class DraftModelSpeculator(BaseSpeculator):
+         vllm_config = get_draft_vllm_config(vllm_config)
+@@ -274,6 +276,18 @@ class DraftModelSpeculator(BaseSpeculator):
                  watermark_config.deduplicate_contexts_max_history,
              )
 

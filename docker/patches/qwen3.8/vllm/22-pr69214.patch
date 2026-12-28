@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: 46aa641c55ba7f2462039409f367bfa9d524805c
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: c5b74da384abfc251e8472605dcab28e061c82f4
+Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
@@ -1262,29 +1262,32 @@ index 0000000000000000000000000000000000000000..bf19f741b13aeb327d9d9087fff015a9
 +    marker = {"version": 1, "allocation": "quantization_allocation.json"}
 +    Dory2Config(fold_loop_conditioning=True, per_tensor_quantization=marker).validate()
 diff --git a/tests/v1/core/test_aux_objects.py b/tests/v1/core/test_aux_objects.py
-index 8fa9a76144aa25de6721ddb35052e0df2d7a4163..81c6b57b2a268edb8c3476bf8dbc4c369235f6cf 100644
+index 7700f1ebbc558ed708ba9e739e8417154e04ce90..a8247e3db3fe1f614e8c7fcf174d9666e8314a7e 100644
 --- a/tests/v1/core/test_aux_objects.py
 +++ b/tests/v1/core/test_aux_objects.py
-@@ -12,11 +12,12 @@ import pytest
+@@ -12,6 +12,7 @@ import pytest
  import regex as re
  import torch
  from safetensors.numpy import save
 +from transformers import OPTConfig
 
+ from tests.config_utils import create_test_vllm_config
  from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
- from tests.v1.core.test_async_scheduler import PipelinedEngine
- from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
--from vllm.config import AuxOutputConfig
-+from vllm.config import AuxOutputConfig, ModelConfig
+@@ -20,7 +21,7 @@ from tests.v1.core.utils import (
+     EOS_TOKEN_ID,
+     create_scheduler,
+ )
+-from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
++from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ModelConfig, ParallelConfig
  from vllm.distributed.aux_output_connector import worker as aux_worker
  from vllm.distributed.aux_output_connector.connector import (
      AuxOutputConnectorMetadata,
-@@ -805,13 +806,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
-     ],
+@@ -843,13 +844,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
  )
+ @pytest.mark.parametrize("window", [(None, None), (10, None), (10, 20), (None, 0)])
  def test_engine_core_checks_and_salts_object_requests(
--    key_prefix, enabled, cache_salt, stop, resumable, error
-+    tmp_path, key_prefix, enabled, cache_salt, stop, resumable, error
+-    key_prefix, enabled, cache_salt, stop, resumable, error, window
++    tmp_path, key_prefix, enabled, cache_salt, stop, resumable, error, window
  ):
      # The engine core folds the salt of every request on an objects engine,
      # including one whose frontend hashed the prompt with the client's salt.
@@ -4803,7 +4806,7 @@ index 9ec66dadfeb47465358cd45eda7506daed029cf8..1a152e5002dbab860a00b9ec2f5b4f13
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index fc956a5f191170fb4f103397d18f2b98531bdda9..22310359bcc8e739bcf96288c3db4b7e7f604b02 100644
+index d338db37910c51ee24a297d63fc3f2892f0bb7e5..ff4c27a3da997851ff686709eb5eaf9ff6eee816 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1336,6 +1336,17 @@ class EngineCore:
@@ -4821,9 +4824,9 @@ index fc956a5f191170fb4f103397d18f2b98531bdda9..22310359bcc8e739bcf96288c3db4b7e
 +                request.cache_salt = salt
 +                # Frontends may hash before applying model-specific semantics.
 +                request.block_hashes = None
-         if self.vllm_config.aux_output_config.object_key_prefix is not None:
-             prepare_object_request(self.vllm_config, request)
+         prepare_object_request(self.vllm_config, request)
          frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+         req = Request.from_engine_core_request(
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
 index 805448ddcaf3a520a2902a9a5a57b4df64b5263e..4f357f26bcd2296407bae51278646979fbe60e96 100644
 --- a/vllm/v1/engine/input_processor.py
