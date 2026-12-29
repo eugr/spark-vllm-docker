@@ -4,7 +4,7 @@ Subject: [PATCH] [Kernel][Quant][MoE] Per-forward NVFP4 W4A4/W4A16 selection for
 Upstream-PR: https://github.com/vllm-project/vllm/pull/54617
 Upstream-Commit: 69d21d81808bcea2de3b97a0b68c97545808a043
 Integration-Base: 8084f0624dba24aba6ebac62d8e10cc00730a0fe
-Refresh-Base: 4064369ebcca527d8a38bffc38090d50cd81561b
+Refresh-Base: f3068dd7bc7eb2628c27b719caae32db0ee792d3
 
 Preserve the upstream AMD kernel configuration and MonoKernel documentation.
 
@@ -278,10 +278,10 @@ index 0000000000000000000000000000000000000000..bb58ef9015b5678c21be7faee78073ed
 +    assert err.mean() < 2.5e-1, f"mean rel err {err.mean():.3e}"
 +    assert torch.equal(outs[0], outs[2])
 diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
-index 868577f0d1c1530b91daa4e0f13b52b4de2937fc..c20b555352adaefb21b849b09658fce846b38d31 100644
+index 2792753cad53878b8c16a7e5fd51c6d9cdfc92cc..489339a7581561662603d40c37812d48e7a0aa0a 100644
 --- a/vllm/config/kernel.py
 +++ b/vllm/config/kernel.py
-@@ -137,6 +137,7 @@ InTreeMoEBackend = Literal[
+@@ -142,6 +142,7 @@ InTreeMoEBackend = Literal[
      "flashinfer_cutedsl",
      "flashinfer_moe_ep_cutedsl",
      "flashinfer_b12x",
@@ -289,10 +289,10 @@ index 868577f0d1c1530b91daa4e0f13b52b4de2937fc..c20b555352adaefb21b849b09658fce8
      "b12x",
      "flashinfer_moe_ep_mega_deep_gemm",
      "marlin",
-@@ -421,6 +422,17 @@ class KernelConfig:
+@@ -523,6 +524,17 @@ class KernelConfig:
      """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
      `AmdKernelsConfig`."""
- 
+
 +    nvfp4_moe_dynamic_max_tokens: int = Field(default=0, ge=0)
 +    """With moe_backend="flashinfer_cutile", run NVFP4 routed experts as W4A16
 +    for forwards of at most this many tokens and W4A4 above it. Zero selects
@@ -307,8 +307,8 @@ index 868577f0d1c1530b91daa4e0f13b52b4de2937fc..c20b555352adaefb21b849b09658fce8
      moe_backend: MoEBackend = "auto"
      """Backend for MoE expert computation kernels. Out-of-tree platforms can
      add names to the in-tree options:
-@@ -445,6 +457,9 @@ class KernelConfig:
-       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+@@ -549,6 +561,9 @@ class KernelConfig:
+       on Blackwell, SiTU activations; requires expert parallelism and NVSHMEM
      - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
        (RTX Pro 6000 / DGX Spark)
 +    - "flashinfer_cutile": Use FlashInfer unified-MoE cuTile kernels for NVFP4

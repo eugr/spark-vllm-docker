@@ -117,6 +117,21 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+On vLLM `f3068dd7bc7eb2628c27b719caae32db0ee792d3` and FlashInfer
+`63fc08d161e2e1fc0627d95c28ddc8fcd6ff60bd`, all 21 vLLM patches and both
+FlashInfer patches apply. Two vendored PR heads advanced:
+
+- Dory2 #69214 at `fe16db0856fb2404f4380f24f67b94ce5c6029f7` isolates loop
+  variants during CUDA graph profiling and replay, updates prefix cache salts,
+  guards GDP prefill and decode, and checks Marlin support before packing.
+- Inkling #73631 at `7023d09d76d3e26b88e30fa424573d3d5ee6c82c` merged main.
+  Its diff against the new main parent has the same stable patch ID.
+
+Patch 08 retains upstream's SiTU activation documentation. Patch 24 preserves
+the self-dispatching FlashInfer expert class and the platform allocator type
+alongside the local offload changes. The closed #54912, #59021 and #60646
+backports still supply changes missing from this target.
+
 On vLLM `cd4d2f7007a51d0cfddfa36991c46c166edb8b8d` and FlashInfer
 `5faa8cd5045ca6ba7f0dc0949797a492153a2f17`, the regular series contains
 21 vLLM patches and two FlashInfer patches. PR #73631 merged main into its

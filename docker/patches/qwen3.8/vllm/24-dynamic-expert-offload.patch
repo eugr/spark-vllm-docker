@@ -4,7 +4,7 @@ Source: https://github.com/dbotwinick/vllm/tree/e057d5aa1b1f35761386117435a5047c
 Source-Base: 1bafc737293f1bc52ae1240cf8eb6cc93c986138
 Source-Patch: reduced-stack-20261217/integrated.patch
 Source-SHA256: 3f93d31317ec311c02c93645c0d3ede3978dd77d2e6ac8e29c1207c51d1fd40a
-Refresh-Base: cd4d2f7007a51d0cfddfa36991c46c166edb8b8d
+Refresh-Base: f3068dd7bc7eb2628c27b719caae32db0ee792d3
 SPDX-License-Identifier: Apache-2.0
 
 Includes the community work from vLLM #62060, #66372, #66374 and #70555
@@ -4440,13 +4440,13 @@ index 0000000000000000000000000000000000000000..6aee2ed2c0a1e0d574f8f24e876e6b7c
 +        config,
 +    )
 diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py b/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py
-index 684f05aa95eb58dd9be4c8cdffdf5165d66d6146..47bd58561c550da089b826dcb8b6c63105ac83a1 100644
+index e844b7e1146defb678a8d7c4986ce27b7d243398..f6a968512dcb516de81f6ee5e994d3fec718c17e 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py
-@@ -58,6 +58,9 @@ _supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU
+@@ -59,6 +59,9 @@ _supported_activations: frozenset[MoEActivation] = frozenset(
 
 
- class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
+ class FlashInferMoeEpExperts(SelfDispatchingExperts):
 +    # apply() runs on weights its adapter holds, not on w1/w2.
 +    reads_weight_args = False
 +
@@ -5042,13 +5042,13 @@ index 63c98e9da0a4182806e6704e6c08c7186b71e037..fb8282043e0bbc843188fdcbeeea78a8
      device_name: str = "cuda"
      device_type: str = "cuda"
 diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
-index 7ab4bbc08d539ddf7a0b007704b07bbc0db13e07..b52c761d11e912a68f49be75f14d396256dbec72 100644
+index fe824ce88bd3e1a98a201ef3465edd7e4a839d83..842651622368863ede470f68e8371951d401fc43 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
 @@ -22,7 +22,11 @@ if TYPE_CHECKING:
-     from vllm.config import ParallelConfig, VllmConfig
      from vllm.config.compilation import CUDAGraphCaptureDefaults
      from vllm.config.kernel import IrOpPriorityConfig
+     from vllm.device_allocator import MemAllocator
 +    from vllm.config.offload import OffloadConfig
      from vllm.inputs import EngineInput
 +    from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
@@ -5057,7 +5057,7 @@ index 7ab4bbc08d539ddf7a0b007704b07bbc0db13e07..b52c761d11e912a68f49be75f14d3962
      from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
      from vllm.pooling_params import PoolingParams
      from vllm.sampling_params import SamplingParams
-@@ -1366,6 +1370,26 @@ class Platform:
+@@ -1398,6 +1402,26 @@ class Platform:
          """Whether this platform can run expert parallel load balancing."""
          return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
 
