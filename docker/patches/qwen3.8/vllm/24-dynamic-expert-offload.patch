@@ -4,7 +4,7 @@ Source: https://github.com/dbotwinick/vllm/tree/e057d5aa1b1f35761386117435a5047c
 Source-Base: 1bafc737293f1bc52ae1240cf8eb6cc93c986138
 Source-Patch: reduced-stack-20261217/integrated.patch
 Source-SHA256: 3f93d31317ec311c02c93645c0d3ede3978dd77d2e6ac8e29c1207c51d1fd40a
-Refresh-Base: f3068dd7bc7eb2628c27b719caae32db0ee792d3
+Refresh-Base: b773ea223c679893dc2d3df842c0953f88a6d888
 SPDX-License-Identifier: Apache-2.0
 
 Includes the community work from vLLM #62060, #66372, #66374 and #70555
@@ -15,7 +15,7 @@ Rebased after the regular source series. Preserve upstream lpt_2d, phased
 prefill statistics and flashinfer_a2a_fused alongside incremental placement.
 
 diff --git a/.buildkite/test_areas/engine.yaml b/.buildkite/test_areas/engine.yaml
-index 8b6999d2aaa95b19e08bf60c5cdc3c678d190d3e..5ff3d8de931978e43fb82c64ca654dee5fe40129 100644
+index bd2cd0a2c14ab45d3f4468a67fde780c11411474..08f27f951a7b461d6f96abbc847b5c74ea81fbd2 100644
 --- a/.buildkite/test_areas/engine.yaml
 +++ b/.buildkite/test_areas/engine.yaml
 @@ -19,6 +19,7 @@ steps:
@@ -62,7 +62,7 @@ index 0b2c32962cf4c66da3e1557ce5f034c59f44c022..24e6f1c283997efc9b7cbb78b32658eb
 @@ -41,6 +56,23 @@ steps:
        - vllm/platforms/interface.py
        - vllm/platforms/rocm.py
-
+ 
 +- label: ":nvidia: (GH200) CUDA Expert Tier Storage"
 +  key: cuda-expert-tier-storage
 +  depends_on:
@@ -84,10 +84,10 @@ index 0b2c32962cf4c66da3e1557ce5f034c59f44c022..24e6f1c283997efc9b7cbb78b32658eb
    key: eplb-execution
    automatic_shard: true
 diff --git a/docs/serving/expert_parallel_deployment.md b/docs/serving/expert_parallel_deployment.md
-index 1725a0fddcafc3c42e42f854403fe807be0b7a7b..8ae28d19135bee331ff3e1b31c77588066eeca36 100644
+index 97a74fff0654a1ee027ce215e07f694a6419730f..d373e2be40855f8bbbe51edccea2a97713f5a286 100644
 --- a/docs/serving/expert_parallel_deployment.md
 +++ b/docs/serving/expert_parallel_deployment.md
-@@ -293,10 +293,16 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
+@@ -294,10 +294,16 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
  | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
  | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
  | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
@@ -102,13 +102,13 @@ index 1725a0fddcafc3c42e42f854403fe807be0b7a7b..8ae28d19135bee331ff3e1b31c775880
 +| `tier_frequency_half_life` | Real forwards after which an LFRU observation contributes half its original frequency | `256` |
 +| `tier_recency_scale` | Forwards of inactivity that halve an LFRU score, in addition to frequency aging | `128` |
 +| `tier_max_migration_bytes` | LFRU payload limit across all layers of one model per rearrangement, including promoted/demoted packed weights and scales. Intermediate buffer traffic is additional. | `268435456` (256 MiB) |
-
+ 
  Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
-
-@@ -400,6 +406,91 @@ For DeepSeekV3, this is approximately `2.4 GB` for one redundant expert per EP r
-
+ 
+@@ -401,6 +407,91 @@ For DeepSeekV3, this is approximately `2.4 GB` for one redundant expert per EP r
+ 
  The `symm_mem` communicator requires all EP ranks in one NVLink domain (MNNVL across nodes). It allocates its one-layer receive buffer in symmetric memory instead of regular memory, and senders write into it directly, so it uses no more memory than the other backends.
-
+ 
 +### Expert slot tiers (per-expert CPU offload)
 +
 +With `--cpu-offload-per-expert`, `--cpu-offload-gb` is spent on routed expert
@@ -195,21 +195,13 @@ index 1725a0fddcafc3c42e42f854403fe807be0b7a7b..8ae28d19135bee331ff3e1b31c775880
 +not reserve enough KV memory for 16 simultaneous requests at the maximum length.
 +
  ### Example Command
-
+ 
  Single node deployment with EPLB enabled:
 diff --git a/tests/basic_correctness/cpu_offload/test_cpu_offload.py b/tests/basic_correctness/cpu_offload/test_cpu_offload.py
-index d1dff849ce6092356d417c818e8bbd4504bc4756..392a7af5e5a7a5f75253947dc4c7ba7e1817619a 100644
+index 560686592aecf2cdb7723313b2a438d38dc5a2d5..3dd7555cd51cf079271d44c95fb1039912fd9b60 100644
 --- a/tests/basic_correctness/cpu_offload/test_cpu_offload.py
 +++ b/tests/basic_correctness/cpu_offload/test_cpu_offload.py
-@@ -14,6 +14,7 @@ from vllm.model_executor.offloader import (
-     get_offloader,
-     set_offloader,
- )
-+from vllm.platforms import current_platform
- from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
- from ...models.utils import check_logprobs_close
-@@ -345,3 +346,56 @@ def test_transformers_backend_cpu_offload_outputs(offload_args, env):
+@@ -465,3 +465,56 @@ def test_transformers_backend_cpu_offload_outputs(offload_args, env):
          env1=None,
          env2=env,
      )
@@ -529,7 +521,7 @@ index 0906ebb29eb651e6c330b039a210e025a5a2f43f..ba137c1e7e75ded334eec9f4a1a71819
 @@ -202,16 +202,29 @@ def cpu_group(tmp_path):
  class _ExpertModel(torch.nn.Module):
      """Small real expert weight owner for control-plane and transfer checks."""
-
+ 
 -    def __init__(self):
 +    def __init__(self, num_layers=1):
          super().__init__()
@@ -559,13 +551,13 @@ index 0906ebb29eb651e6c330b039a210e025a5a2f43f..ba137c1e7e75ded334eec9f4a1a71819
 +    @property
 +    def weight(self):
 +        return self.weights[0]
-
-
+ 
+ 
  class _ModelState(EplbModelState):
 @@ -247,10 +260,11 @@ class _State(EplbState):
          return self.selected_policy
-
-
+ 
+ 
 -def _make_model_state(cpu_group, mapping):
 -    model = _ExpertModel()
 +def _make_model_state(cpu_group, mapping, fast_slots=None):
@@ -594,12 +586,12 @@ index 0906ebb29eb651e6c330b039a210e025a5a2f43f..ba137c1e7e75ded334eec9f4a1a71819
          communicator=TorchDistGlooStagedEplbCommunicator(cpu_group),
 +        fast_slots=fast_slots,
      )
-
-
+ 
+ 
 @@ -360,6 +375,65 @@ def test_sync_commit_updates_maps_before_device_work(model_state):
      )
-
-
+ 
+ 
 +@pytest.mark.parametrize("changed_layers", [(), (1,), (0, 2), (3,)])
 +def test_tier_cycle_publishes_only_changed_layers_and_final_completion(
 +    cpu_group, changed_layers
@@ -2225,7 +2217,7 @@ index 0000000000000000000000000000000000000000..6c75fecd91bec605d8b49191b5647ece
 +    )
 +    assert not all(_write_on_compute_then_step(dev, seed) for seed in range(30))
 diff --git a/tests/test_config.py b/tests/test_config.py
-index a70aab37cd9050a5e55c6c2e68e7aa3466d2f450..ca31cf0762cb9ee333a3d67171676a981782d730 100644
+index aae5536b8997da3bbdf18c8d9de1a6d10eacda5b..4e6cb53d901b2408189d71e1b5065ae67d4c819f 100644
 --- a/tests/test_config.py
 +++ b/tests/test_config.py
 @@ -55,6 +55,7 @@ from vllm.config.kernel import IrOpPriorityConfig
@@ -2236,10 +2228,10 @@ index a70aab37cd9050a5e55c6c2e68e7aa3466d2f450..ca31cf0762cb9ee333a3d67171676a98
  from vllm.config.profiler import ProfilerConfig
  from vllm.config.quantization import QuantizationConfigArgs
  from vllm.config.speculative import _validate_qwen3_omni_dspark
-@@ -3685,6 +3686,11 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
+@@ -3729,6 +3730,11 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
      assert target_parallel_config.eplb_config.initial_placement == plan
-
-
+ 
+ 
 +def test_eplb_lfru_requires_rebalancing():
 +    with pytest.raises(ValueError, match="rebalance=True"):
 +        EPLBConfig(rebalance=False, tier_policy="lfru")
@@ -2248,10 +2240,10 @@ index a70aab37cd9050a5e55c6c2e68e7aa3466d2f450..ca31cf0762cb9ee333a3d67171676a98
  def test_initial_placement_rejects_other_placement_strategy(
      monkeypatch: pytest.MonkeyPatch,
  ):
-@@ -4035,6 +4041,43 @@ def test_dspark_draft_eplb_can_be_disabled(
+@@ -4079,6 +4085,43 @@ def test_dspark_draft_eplb_can_be_disabled(
      assert target_parallel_config.eplb_config.initial_placement == plan
-
-
+ 
+ 
 +@pytest.mark.skip_global_cleanup
 +@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA expert tier config")
 +def test_dspark_target_expert_tiers_preserve_draft_eplb_opt_out(tmp_path: Path):
@@ -2293,25 +2285,25 @@ index a70aab37cd9050a5e55c6c2e68e7aa3466d2f450..ca31cf0762cb9ee333a3d67171676a98
  def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
      tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 diff --git a/vllm/config/offload.py b/vllm/config/offload.py
-index bcb614c00459d9f534a45ddc92332d825bae8d9b..e970be9b9e73803267383d0d2da29b79ffda1730 100644
+index 59b80fcbb4ae6436ee334fd3bf3c5e21215445e1..00e76d173e49814f65de9c6e4ec34154cc99cb6e 100644
 --- a/vllm/config/offload.py
 +++ b/vllm/config/offload.py
 @@ -3,9 +3,9 @@
  """Configuration for model weight offloading."""
-
+ 
  import warnings
 -from typing import Literal
 +from typing import Any, Literal
-
+ 
 -from pydantic import Field, model_validator
 +from pydantic import Field, field_validator, model_validator
-
+ 
  from vllm.config.utils import CompileFactors, config, get_compile_factors
-
+ 
 @@ -43,6 +43,65 @@ class UVAOffloadConfig:
      This allows distinguishing parameters like "w2_weight" and "w2_weight_scale".
      """
-
+ 
 +    cpu_offload_per_expert: bool = False
 +    """Spend `cpu_offload_gb` on routed expert slots instead of whole
 +    parameters (CUDA: native-layout NVFP4/MXFP4 on one GPU with host NUMA
@@ -2371,13 +2363,13 @@ index bcb614c00459d9f534a45ddc92332d825bae8d9b..e970be9b9e73803267383d0d2da29b79
 +            },
 +        )
 +
-
+ 
  @config
  class PrefetchOffloadConfig:
-@@ -139,10 +198,10 @@ class OffloadConfig:
+@@ -140,10 +199,10 @@ class OffloadConfig:
      def compile_factors(self) -> CompileFactors:
          """Provide a hash that uniquely identifies all the offload configs.
-
+ 
 -        All fields are included because PrefetchOffloader patches module
 -        forwards and inserts custom ops (wait_prefetch, start_prefetch)
 -        into the computation graph. Changing any offload setting can
@@ -2391,10 +2383,10 @@ index bcb614c00459d9f534a45ddc92332d825bae8d9b..e970be9b9e73803267383d0d2da29b79
          """
          return get_compile_factors(self, ignored_factors=set())
 diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
-index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c589f0f73 100644
+index e3b0ea8bc5af553adb2df16bfac1a95512355088..362cf708537079bb6003dad7f7f22b3a4e3e0e13 100644
 --- a/vllm/config/parallel.py
 +++ b/vllm/config/parallel.py
-@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
+@@ -75,7 +75,7 @@ ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
  ExpertPlacementStrategy = Literal["linear", "round_robin"]
  DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
  DataParallelBackend = Literal["ray", "mp"]
@@ -2403,8 +2395,8 @@ index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c
  DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
  DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
  EPLBCommunicatorBackend = Literal[
-@@ -222,12 +222,25 @@ class EPLBConfig:
-
+@@ -254,12 +254,25 @@ class EPLBConfig:
+ 
      policy: EPLBPolicyOption | str | None = None
      """Built-in or platform-defined policy name. None selects the platform default
 -    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
@@ -2424,7 +2416,7 @@ index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c
 +    - "lpt_2d": balance decode and prefill load separately, moving only
 +      a few replicas per rearrangement once a layer is close to balanced.
      """
-
+ 
 +    max_moves_per_rank: int = Field(default=8, gt=0)
 +    """With `policy="incremental"`: how many expert slots of one rank a
 +    rearrangement may change, per MoE layer. Bounds the bytes each
@@ -2433,10 +2425,10 @@ index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c
      communicator: EPLBCommunicatorBackend | str | None = None
      """
      Backend for EPLB expert weight communication:
-@@ -261,6 +274,48 @@ class EPLBConfig:
+@@ -293,6 +306,48 @@ class EPLBConfig:
      additional sequential communication steps. This option only applies to
      async EPLB and is disabled by default."""
-
+ 
 +    tier_policy: Literal["load", "lfru"] = "load"
 +    """Expert tier admission signal: windowed token load, or frequency and
 +    recency of expert use. LFRU currently supports CUDA on one rank without
@@ -2482,7 +2474,7 @@ index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c
      @property
      def migration_batching_enabled(self) -> bool:
          """Whether contention-aware batching is active for this configuration."""
-@@ -782,20 +837,9 @@ class ParallelConfig:
+@@ -830,20 +885,9 @@ class ParallelConfig:
                  )
              if not self.enable_expert_parallel:
                  raise ValueError("enable_expert_parallel must be True to use EPLB.")
@@ -2507,18 +2499,18 @@ index e6ad831cb96e32446858663811b5867675c44597..18331d6e7969265f8db6cad13f8d987c
                  self.eplb_config.initial_placement is not None
                  and self.expert_placement_strategy != "linear"
 diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
-index 6861dc020291a3a9156bddbb6fa1676c14da811b..d9435a187edf348bc29d394bf219e2788aba32e4 100644
+index aa92adc64690cad8d6e78bc5aa77668a0409b464..e6c3d2c08e69bbdf118d60e608e97c47d0268de0 100644
 --- a/vllm/config/vllm.py
 +++ b/vllm/config/vllm.py
-@@ -2494,6 +2494,7 @@ class VllmConfig:
+@@ -2498,6 +2498,7 @@ class VllmConfig:
          self._disable_cudagraphs_for_stock_torch_compile()
          self._validate_model_runner()
          self._resolve_extensible_kv_cache()
 +        self._validate_eplb_world()
-
+ 
          self._validate_profiler_config()
          self._validate_batch_sharded_sampling()
-@@ -2773,12 +2774,30 @@ class VllmConfig:
+@@ -2777,12 +2778,30 @@ class VllmConfig:
                      "NCCL_GRAPH_REGISTER=%s pins the CUDA graph pool during sleep.",
                      value,
                  )
@@ -2529,7 +2521,7 @@ index 6861dc020291a3a9156bddbb6fa1676c14da811b..d9435a187edf348bc29d394bf219e278
          self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
          # Must stay last, after every RuntimeDefault field has been resolved.
          assert_runtime_defaults_resolved(self)
-
+ 
 +    def _resolve_uva_stage_min_tokens(self) -> None:
 +        """Resolve "auto" for `cpu_offload_stage_min_tokens` once the CUDA graph
 +        capture sizes are final, so the threshold stays above every captured
@@ -2549,10 +2541,10 @@ index 6861dc020291a3a9156bddbb6fa1676c14da811b..d9435a187edf348bc29d394bf219e278
      def _set_max_num_scheduled_tokens(self):
          """In most cases, the scheduler may schedule a batch with as many tokens as the
          worker is configured to handle.
-@@ -3722,6 +3741,66 @@ class VllmConfig:
-
+@@ -3724,6 +3743,66 @@ class VllmConfig:
+ 
          return unsupported
-
+ 
 +    def _validate_eplb_world(self) -> None:
 +        """EPLB balances the ranks of the EP group, which spans the TP x PCP x
 +        DP ranks. On a single rank it only has work with expert slots in
@@ -2644,10 +2636,10 @@ index a8e3aba272bef163efc6f45e9bb4891cf3ac9bcd..2e4822845601476c6ab9148838dcf638
 +        tier_scores,
 +    )
      assert new_physical_to_logical_map.device == torch.device("cpu")
-
+ 
      return new_physical_to_logical_map
 @@ -243,6 +256,19 @@ def _transfer_cycle(
-
+ 
              assert physical_to_logical_map_cpu is not None
              assert new_physical_to_logical_map is not None
 +            if (
@@ -2667,7 +2659,7 @@ index a8e3aba272bef163efc6f45e9bb4891cf3ac9bcd..2e4822845601476c6ab9148838dcf638
                  old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                  new_layer_indices=new_physical_to_logical_map[layer_idx],
 diff --git a/vllm/distributed/eplb/eplb_communicator.py b/vllm/distributed/eplb/eplb_communicator.py
-index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5dfb6bce25 100644
+index 8d73732fff1acd4116ca3dbcdef8e5e4ba0bae08..a3a994ab4eaca47ee121468e92e60c3ccda27e30 100644
 --- a/vllm/distributed/eplb/eplb_communicator.py
 +++ b/vllm/distributed/eplb/eplb_communicator.py
 @@ -9,6 +9,7 @@ import uuid
@@ -2675,7 +2667,7 @@ index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5d
  from collections.abc import Sequence
  from datetime import timedelta
 +from typing import cast
-
+ 
  import numpy as np
  import torch
 @@ -24,6 +25,7 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
@@ -2686,7 +2678,7 @@ index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5d
  from vllm.distributed.parallel_state import (
      GroupCoordinator,
      get_pp_group,
-@@ -913,7 +915,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
+@@ -912,7 +914,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
  def create_eplb_communicator(
      group_coordinator: GroupCoordinator,
      backend: str,
@@ -2695,7 +2687,7 @@ index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5d
      expert_buffer: Sequence[torch.Tensor] | None,
      prev_communicator: EplbCommunicator | None = None,
  ) -> EplbCommunicator:
-@@ -943,6 +945,18 @@ def create_eplb_communicator(
+@@ -942,6 +944,18 @@ def create_eplb_communicator(
      """
      first_layer = expert_weights[0] if expert_weights else []
      tensor_device_type = first_layer[0].device.type if first_layer else "cpu"
@@ -2714,16 +2706,16 @@ index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5d
      torch_group = (
          group_coordinator.cpu_group
          if tensor_device_type == "cpu"
-@@ -1001,7 +1015,7 @@ def create_eplb_communicator(
+@@ -1000,7 +1014,7 @@ def create_eplb_communicator(
          return _create_pynccl()
-
+ 
      if backend == "symm_mem":
 -        return SymmMemEplbCommunicator(group_coordinator, first_layer)
 +        return SymmMemEplbCommunicator(group_coordinator, plain_first_layer)
      elif backend == "nixl":
          if not has_nixl():
              raise RuntimeError(
-@@ -1016,7 +1030,7 @@ def create_eplb_communicator(
+@@ -1015,7 +1029,7 @@ def create_eplb_communicator(
          try:
              return NixlEplbCommunicator(
                  cpu_group=group_coordinator.cpu_group,
@@ -2733,7 +2725,7 @@ index 9f6851b28297e6f1b364cc0804f935b14e0e31a4..8c274b7dfa751a2484a9c8cec4a35e5d
                  prev_communicator=(
                      prev_communicator
 diff --git a/vllm/distributed/eplb/eplb_state.py b/vllm/distributed/eplb/eplb_state.py
-index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32962fafd9 100644
+index 2580d451e481a5caa94cdb9d1b68c6900d59379d..17ef2e5d3340dc07d81c02903445fd1f39e80410 100644
 --- a/vllm/distributed/eplb/eplb_state.py
 +++ b/vllm/distributed/eplb/eplb_state.py
 @@ -30,6 +30,7 @@ import time
@@ -2741,7 +2733,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
  from collections.abc import Sequence
  from dataclasses import dataclass
 +from typing import TYPE_CHECKING
-
+ 
  import torch
  from torch.distributed import ProcessGroup, all_reduce
 @@ -54,7 +55,17 @@ from vllm.utils.torch_utils import PIN_MEMORY
@@ -2766,13 +2758,13 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 @@ -63,6 +74,9 @@ from .rebalance_execute import (
      rearrange_expert_weights_inplace,
  )
-
+ 
 +if TYPE_CHECKING:
 +    from .tier_lfru import TierLfruHistory
 +
  logger = init_logger(__name__)
-
-
+ 
+ 
 @@ -292,6 +306,25 @@ class EplbModelState:
      pointers remain stable across CUDA-graph replays.  The router kernel
      indexes this list with `dbo_current_ubatch_id()`.
@@ -2796,7 +2788,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +        if self.tier_row_bytes is not None:
 +            self.tier_migrated_bytes += changed_slots * self.tier_row_bytes[layer]
 +            self.tier_migrated_slots += changed_slots
-
+ 
      def _commit_eplb_maps_for_layer(
          self,
 @@ -385,6 +418,9 @@ class EplbModelState:
@@ -2807,7 +2799,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +            result.layer_idx, int((~result.transfer_metadata.is_unchanged).sum())
 +        )
          self.num_committed_layers = result.layer_idx + 1
-
+ 
          if result.layer_idx == self.model.num_moe_layers - 1:
 @@ -496,6 +532,9 @@ class EplbState:
          every rank until FT recovery clears it. An error with an older epoch
@@ -2832,10 +2824,10 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +        if issubclass(policy, IncrementalEplbPolicy):
 +            return policy.configured(eplb_config.max_moves_per_rank)
 +        return policy()
-
+ 
      def add_model(
          self,
-@@ -713,10 +757,18 @@ class EplbState:
+@@ -720,10 +764,18 @@ class EplbState:
              assert backend is not None, (
                  "EPLB communicator backend must be set by ParallelConfig"
              )
@@ -2855,7 +2847,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
              )
              communicator = self.create_model_communicator(
                  group_coordinator=get_eplb_group(),
-@@ -753,8 +805,95 @@ class EplbState:
+@@ -760,8 +812,95 @@ class EplbState:
              communicator=communicator,
              num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
          )
@@ -2893,7 +2885,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +                    expert_load_pass, physical_to_logical_map
 +                )
          self.model_states[hash_config_cached(model_config)] = model_state
-
+ 
 +    def order_tiers(
 +        self,
 +        model_state: EplbModelState,
@@ -2951,7 +2943,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
      def prepare_forward(
          self,
          model_config: ModelConfig,
-@@ -880,6 +1019,17 @@ class EplbState:
+@@ -887,6 +1026,17 @@ class EplbState:
                          )
                      # A blocking read here would wait for the queued forward.
                      tokens = torch.stack([avg_tokens_tensor, max_tokens_tensor])
@@ -2969,7 +2961,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
                      stats.append(
                          (
                              eplb_model_state.model_name,
-@@ -897,6 +1047,11 @@ class EplbState:
+@@ -904,6 +1054,11 @@ class EplbState:
          if not is_dummy:
              should_record = self._should_record_current_step(log_stats=log_stats)
              for eplb_model_state in self.model_states.values():
@@ -2981,7 +2973,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
                  if should_record:
                      eplb_model_state.expert_load_window[
                          self.expert_load_window_step
-@@ -997,7 +1152,8 @@ class EplbState:
+@@ -1004,7 +1159,8 @@ class EplbState:
                  break
              pending.popleft()
              for model_name, rearrangement_status, tokens in stats:
@@ -2991,7 +2983,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
                  balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
                  logger.info(
                      "EPLB step: %d for model %s: avg_tokens=%.2f, "
-@@ -1009,6 +1165,17 @@ class EplbState:
+@@ -1016,6 +1172,17 @@ class EplbState:
                      balancedness,
                      rearrangement_status,
                  )
@@ -3006,10 +2998,10 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +                        unique_fast,
 +                        unique_total,
 +                    )
-
+ 
      def _should_record_current_step(self, log_stats: bool = False) -> bool:
          """Return whether expert-load recording should be enabled this step.
-@@ -1017,6 +1184,8 @@ class EplbState:
+@@ -1024,6 +1191,8 @@ class EplbState:
          1) The next rearrangement step, so the sliding window is ready.
          2) The next balancedness logging step, when log_stats is enabled.
          """
@@ -3018,7 +3010,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
          steps_remaining = (
              self.expert_rearrangement_step_interval - self.expert_rearrangement_step
          )
-@@ -1116,6 +1285,12 @@ class EplbState:
+@@ -1123,6 +1292,12 @@ class EplbState:
          phased = self.policy.needs_prefill_load and not use_last_expert_load
          prefill_expert_load_windows = []
          for eplb_model_state in self.model_states.values():
@@ -3031,15 +3023,15 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
              if use_last_expert_load:
                  # Distribute rank 0's saved counts through the existing all-reduce.
                  saved_load = eplb_model_state.last_expert_load
-@@ -1184,6 +1359,7 @@ class EplbState:
+@@ -1191,6 +1366,7 @@ class EplbState:
              )
-
+ 
          # Get new expert mappings
 +        self.last_rearrange_changed = False
          for i, (eplb_model_state, global_expert_load_window) in enumerate(
              zip(self.model_states.values(), global_expert_load_windows)
          ):
-@@ -1204,13 +1380,26 @@ class EplbState:
+@@ -1211,13 +1387,26 @@ class EplbState:
                      prefill_cpu = (
                          prefill_expert_load_windows[i].cpu() if phased else None
                      )
@@ -3064,13 +3056,13 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +                    old_physical_to_logical_map,
 +                    tier_scores,
 +                )
-
+ 
                  skip_rearrange = not is_profile and torch.equal(
                      new_physical_to_logical_map, old_physical_to_logical_map
-@@ -1241,6 +1430,12 @@ class EplbState:
+@@ -1248,6 +1437,12 @@ class EplbState:
                              proposed_imbalance,
                          )
-
+ 
 +                if not skip_rearrange and not is_profile:
 +                    self.last_rearrange_changed |= bool(
 +                        (old_physical_to_logical_map != new_physical_to_logical_map)
@@ -3080,7 +3072,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
                  if not skip_rearrange:
                      # Update expert weights
                      assert eplb_model_state.communicator is not None
-@@ -1259,6 +1454,17 @@ class EplbState:
+@@ -1266,6 +1461,17 @@ class EplbState:
                          eplb_model_state._commit_eplb_maps(
                              new_physical_to_logical_map=new_physical_to_logical_map,
                          )
@@ -3095,7 +3087,7 @@ index f22f9ed4f2d4b25d4ae7dad12c5383e028213c50..62f1b6082d1e283dd43990e4d28a2d32
 +                            )
 +                            for layer, slots in enumerate(changed):
 +                                eplb_model_state.record_tier_migration(layer, slots)
-
+ 
                  if is_main_rank:
                      assert start_event is not None
 diff --git a/vllm/distributed/eplb/expert_weights.py b/vllm/distributed/eplb/expert_weights.py
@@ -3324,19 +3316,19 @@ index 67102291bd1ecce848df638d416f8e500dcd8a51..a27923443c93ca6377c40128a8d6ca8a
 --- a/vllm/distributed/eplb/policy/__init__.py
 +++ b/vllm/distributed/eplb/policy/__init__.py
 @@ -6,9 +6,14 @@ from vllm.config.parallel import EPLBPolicyOption
-
+ 
  from .abstract import AbstractEplbPolicy, EplbStats, PhasedEplbStats
  from .default import DefaultEplbPolicy
 +from .incremental import IncrementalEplbPolicy
  from .lpt_2d import Lpt2dEplbPolicy
-
+ 
 -EPLB_POLICIES = {"default": DefaultEplbPolicy, "lpt_2d": Lpt2dEplbPolicy}
 +EPLB_POLICIES: dict[str, type[AbstractEplbPolicy]] = {
 +    "default": DefaultEplbPolicy,
 +    "lpt_2d": Lpt2dEplbPolicy,
 +    "incremental": IncrementalEplbPolicy,
 +}
-
+ 
  # Ensure that the EPLB_POLICIES keys match the EPLBPolicyOption values
  assert set(EPLB_POLICIES.keys()) == set(get_args(EPLBPolicyOption))
 @@ -19,5 +24,6 @@ __all__ = [
@@ -3529,7 +3521,7 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
 --- a/vllm/distributed/eplb/rebalance_execute.py
 +++ b/vllm/distributed/eplb/rebalance_execute.py
 @@ -14,6 +14,10 @@ from torch.distributed import ProcessGroup, all_gather
-
+ 
  from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
  from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
 +from vllm.distributed.eplb.expert_weights import (
@@ -3547,8 +3539,8 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
 +    """Row of the transfer buffer that stages each local row (num_local_experts,),
 +    -1 for rows not staged; None when the buffer has a row per local expert and
 +    row `i` stages row `i`."""
-
-
+ 
+ 
  @dataclass(slots=True)
 @@ -208,7 +216,7 @@ def _execute_migration_batch(
      old_rows: dict[int, int],
@@ -3570,8 +3562,8 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
      layer_idx: int,
 @@ -304,11 +312,36 @@ def _get_migration_row(
      raise RuntimeError(message)
-
-
+ 
+ 
 +def _buffer_rows(
 +    staged: np.ndarray,
 +    expert_weights_buffers: Sequence[torch.Tensor],
@@ -3608,7 +3600,7 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
      ep_rank: int,
 @@ -380,6 +413,15 @@ def move_to_buffer(
      recv_primary_mask[dst_rows] = True
-
+ 
      eligible_local_buffer_mask = np.logical_and(~is_unchanged, is_received_locally)
 +    buffer_rows = _buffer_rows(
 +        np.logical_or(eligible_local_buffer_mask, recv_primary_mask),
@@ -3619,7 +3611,7 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
 +
 +    def staged(row: int) -> int:
 +        return row if buffer_rows is None else int(buffer_rows[row])
-
+ 
      # 1. Local moves into tmp buffers
      if bool(eligible_local_buffer_mask.any()) and send_count > 0:
 @@ -393,7 +435,7 @@ def move_to_buffer(
@@ -3637,7 +3629,7 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
          recv_dst_rows=recv_dst_rows,
 +        buffer_rows=buffer_rows,
      )
-
+ 
      # Migration batching is disabled by default and must be explicitly enabled.
      if enable_migration_batching:
 +        if buffer_rows is not None:
@@ -3657,8 +3649,8 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
                  expert_id=int(expert),
              )
 @@ -501,8 +548,8 @@ def move_to_buffer(
-
-
+ 
+ 
  def move_from_buffer(
 -    expert_weights: Sequence[torch.Tensor],
 -    expert_weights_buffers: list[torch.Tensor],
@@ -3669,7 +3661,7 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
      ep_rank: int,
 @@ -562,6 +609,8 @@ def move_from_buffer(
          src_rows = np.concatenate([src_rows, prim_dsts_sorted[pos[valid]]])
-
+ 
      if dst_rows.size:
 +        if transfer_metadata.buffer_rows is not None:
 +            src_rows = transfer_metadata.buffer_rows[src_rows]
@@ -3677,8 +3669,8 @@ index ed26f874a5c3bb1a56bea15670356a8b69d52e77..5683f454edf8406f5e45b8fc0f13c315
              expert_weights,
              dst_rows.tolist(),
 @@ -584,20 +633,23 @@ def _copy_rows_kernel(
-
-
+ 
+ 
  def copy_rows(
 -    dst: Sequence[torch.Tensor],
 +    dst: Sequence[ExpertWeight],
@@ -3865,10 +3857,10 @@ index 0000000000000000000000000000000000000000..9eae74a116742c8887d80447483da01d
 +        age = (self.step - self.last_seen).float()
 +        return self.frequency / (1 + age / self.recency_scale)
 diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
-index 20111b56c7a186ad545c8fdd61a45534d07178bb..d35504ed6f06be5c22f372a55ffe19a8c9218465 100644
+index ddb31ef7b194a22143805b5bd96a0929135f0ac4..eb3b57ff9863d5cc1b2b480180eefb617745f2db 100644
 --- a/vllm/engine/arg_utils.py
 +++ b/vllm/engine/arg_utils.py
-@@ -408,7 +408,12 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
+@@ -425,7 +425,12 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                  "safetensors_prefetch_block_size",
                  "max_num_queued_tokens",
              }
@@ -3882,7 +3874,7 @@ index 20111b56c7a186ad545c8fdd61a45534d07178bb..d35504ed6f06be5c22f372a55ffe19a8
                  kwargs[name]["type"] = human_readable_int_or_auto
                  kwargs[name]["help"] += f"\n\n{human_readable_int_or_auto.__doc__}"
              elif name in human_readable_int_args:
-@@ -595,6 +600,9 @@ class EngineArgs:
+@@ -621,6 +626,9 @@ class EngineArgs:
      offload_backend: OffloadBackend = OffloadConfig.offload_backend
      cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
      cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
@@ -3892,7 +3884,7 @@ index 20111b56c7a186ad545c8fdd61a45534d07178bb..d35504ed6f06be5c22f372a55ffe19a8
      offload_group_size: int = PrefetchOffloadConfig.offload_group_size
      offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
      offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
-@@ -1524,6 +1532,17 @@ class EngineArgs:
+@@ -1564,6 +1572,17 @@ class EngineArgs:
          offload_group.add_argument(
              "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
          )
@@ -3910,7 +3902,7 @@ index 20111b56c7a186ad545c8fdd61a45534d07178bb..d35504ed6f06be5c22f372a55ffe19a8
          offload_group.add_argument(
              "--offload-group-size",
              **prefetch_kwargs["offload_group_size"],
-@@ -3028,6 +3047,9 @@ class EngineArgs:
+@@ -3113,6 +3132,9 @@ class EngineArgs:
              uva=UVAOffloadConfig(
                  cpu_offload_gb=self.cpu_offload_gb,
                  cpu_offload_params=self.cpu_offload_params,
@@ -3921,13 +3913,13 @@ index 20111b56c7a186ad545c8fdd61a45534d07178bb..d35504ed6f06be5c22f372a55ffe19a8
              prefetch=PrefetchOffloadConfig(
                  offload_group_size=self.offload_group_size,
 diff --git a/vllm/model_executor/layers/fused_moe/b12x.py b/vllm/model_executor/layers/fused_moe/b12x.py
-index a65744d26f0f66b43a1c513d7bb58ddd6618c766..c1323371d94778122450b4b3f813f6e22c58334a 100644
+index b8a5d303bae6df9498dc479a64a2f2bba4e4165c..2eb43b5ea485894b6d555830c91f653f8a734746 100644
 --- a/vllm/model_executor/layers/fused_moe/b12x.py
 +++ b/vllm/model_executor/layers/fused_moe/b12x.py
-@@ -249,6 +249,9 @@ def _canonicalize_fp4_zero_signs_(packed: torch.Tensor) -> None:
+@@ -258,6 +258,9 @@ def _canonicalize_fp4_zero_signs_(packed: torch.Tensor) -> None:
  class B12xExperts(mk.FusedMoEExpertsModular):
      """FP4 MoE experts backed by the b12x SM12x planned API."""
-
+ 
 +    # apply() runs on weights prepared at load time, not on w1/w2.
 +    reads_weight_args = False
 +
@@ -4444,8 +4436,8 @@ index e844b7e1146defb678a8d7c4986ce27b7d243398..f6a968512dcb516de81f6ee5e994d3fe
 --- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_moe_ep.py
 @@ -59,6 +59,9 @@ _supported_activations: frozenset[MoEActivation] = frozenset(
-
-
+ 
+ 
  class FlashInferMoeEpExperts(SelfDispatchingExperts):
 +    # apply() runs on weights its adapter holds, not on w1/w2.
 +    reads_weight_args = False
@@ -4459,7 +4451,7 @@ index da8efd114743854c84fe6164805c3253f35fd845..eb63e106f7bb9902f1bc369bb09ec8aa
 +++ b/vllm/model_executor/layers/fused_moe/modular_kernel.py
 @@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, final
  import torch
-
+ 
  import vllm.envs as envs
 +from vllm.distributed.eplb.expert_weights import ExpertWeight
  from vllm.model_executor.layers.fused_moe.activation import (
@@ -4481,13 +4473,13 @@ index da8efd114743854c84fe6164805c3253f35fd845..eb63e106f7bb9902f1bc369bb09ec8aa
 +    # their own copy of the weights set this False, so the UVA offloader does
 +    # not stage weights they never read.
 +    reads_weight_args: bool = True
-
+ 
      # Called with the unweighted GEMM2 rows and the output to weight and reduce
      # into, replacing the experts' own top-k reduction.
 @@ -620,6 +626,14 @@ class FusedMoEExperts(ABC):
      def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
          pass
-
+ 
 +    def eplb_expert_weights(self, layer: torch.nn.Module) -> list[ExpertWeight] | None:
 +        """The layer's expert tensors as EPLB should address them, one row
 +        per local slot, when the experts keep their slots somewhere other
@@ -4502,7 +4494,7 @@ index da8efd114743854c84fe6164805c3253f35fd845..eb63e106f7bb9902f1bc369bb09ec8aa
 @@ -1747,6 +1761,14 @@ class FusedMoEKernelModularImpl:
              apply_router_weight_in_prepare,
          )
-
+ 
 +        # Large steps may read UVA-offloaded experts from a device copy. After
 +        # _prepare: it can yield to the other micro-batch under DBO.
 +        if self.fused_experts.reads_weight_args:
@@ -4521,36 +4513,36 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
 @@ -1,7 +1,7 @@
  # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
+ 
 -from collections.abc import Callable, Iterable
 +from collections.abc import Callable, Iterable, Sequence
  from enum import Enum
  from typing import TYPE_CHECKING, Any, Literal, cast, overload
-
+ 
 @@ -35,6 +35,10 @@ from vllm.model_executor.weight_transfer import flush_weight_transfers
  from vllm.utils.math_utils import cdiv
-
+ 
  if TYPE_CHECKING:
 +    from vllm.distributed.eplb.expert_weights import ExpertWeight
 +    from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
 +        ExpertSlotTiers,
 +    )
      from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
-
-
+ 
+ 
 @@ -90,6 +94,8 @@ class RoutedExperts(PluggableLayer):
-
+ 
      # Hash-routing table, owned by the gate.
      hash_indices_table: torch.Tensor | None = None
 +    # Expert slots in device and host tiers (--cpu-offload-per-expert).
 +    expert_tiers: "ExpertSlotTiers | None" = None
-
+ 
      def __init__(
          self,
 @@ -211,8 +217,39 @@ class RoutedExperts(PluggableLayer):
              self.intermediate_size_per_partition
          )
-
+ 
 +        moe_quant_params: dict[str, Any] = {
 +            "num_experts": moe_config.num_local_experts,
 +            "hidden_size": self.hidden_size,
@@ -4590,7 +4582,7 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
 @@ -226,19 +263,9 @@ class RoutedExperts(PluggableLayer):
                  f"EPLB is not supported {self.quant_method.__class__.__name__}."
              )
-
+ 
 -        moe_quant_params: dict[str, Any] = {
 -            "num_experts": moe_config.num_local_experts,
 -            "hidden_size": self.hidden_size,
@@ -4606,13 +4598,13 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
          self.quant_method.create_weights(layer=self, **moe_quant_params)
 +        if self.expert_tiers is not None:
 +            self.expert_tiers.attach(self)
-
+ 
          loader = self.shared_expert_online_loader
          if loader is not None and loader.stages_shared_experts:
 @@ -790,6 +817,15 @@ class RoutedExperts(PluggableLayer):
              if loaded is not None:
                  return loaded if return_success else None
-
+ 
 +        # Expert slots in tiers: a fast slot loads into its param row, a slow
 +        # one where the tiers keep it.
 +        if self.expert_tiers is not None:
@@ -4626,9 +4618,9 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
          # should be flipped. Required by GPTQ/AWQ (K-first format).
          # should be whatever dimension intermediate_size_per_partition is
 @@ -1359,7 +1395,7 @@ class RoutedExperts(PluggableLayer):
-
+ 
          return fused_mapping + per_expert_mapping
-
+ 
 -    def get_expert_weights(self) -> Iterable[torch.Tensor]:
 +    def get_expert_weights(self) -> "Sequence[ExpertWeight]":
          def _maybe_make_contiguous(
@@ -4637,7 +4629,7 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
 @@ -1398,6 +1434,12 @@ class RoutedExperts(PluggableLayer):
                  torch.transpose(p.data, 1, 2), requires_grad=False
              )
-
+ 
 +        moe_kernel = getattr(self.quant_method, "moe_kernel", None)
 +        if moe_kernel is not None:
 +            slots = moe_kernel.fused_experts.eplb_expert_weights(self)
@@ -4650,7 +4642,7 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
 @@ -1437,13 +1479,16 @@ class RoutedExperts(PluggableLayer):
              and name not in NON_EXPERT_WEIGHTS
          )
-
+ 
 -        return [
 +        expert_weights = [
              weight.view(self.local_num_experts, -1)
@@ -4662,14 +4654,14 @@ index e58e43ba3fc5f279bbf6d54ffc17fdb9aa96cb0d..64579514fae1019812d8efb02651a4d0
 +        if self.expert_tiers is not None:
 +            return self.expert_tiers.expert_weights(expert_weights)
 +        return expert_weights
-
+ 
      #
      # Execution
 diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
-index f4d8a4f13adb740c4848498845fd85efbcd0a50d..3c5138d1cf805c8ceb5043c07c629f1fdfb3083f 100644
+index d8eb3a3860976daa210bd184ce436d986a3f849e..658eb2f40b4464a8ae104fba3136fccfaf97d6bb 100644
 --- a/vllm/model_executor/model_loader/utils.py
 +++ b/vllm/model_executor/model_loader/utils.py
-@@ -274,6 +274,11 @@ def process_weights_after_loading(
+@@ -281,6 +281,11 @@ def process_weights_after_loading(
                  if shared_expert_loader is not None:
                      shared_expert_loader.finalize(module)
                  quant_method.process_weights_after_loading(module)
@@ -4682,7 +4674,7 @@ index f4d8a4f13adb740c4848498845fd85efbcd0a50d..3c5138d1cf805c8ceb5043c07c629f1f
              # Parameters (e.g. FP8 requantization), which are stamped with the
              # global rank in BasevLLMParameter.__init__. Re-reconcile their TP
 diff --git a/vllm/model_executor/models/interfaces.py b/vllm/model_executor/models/interfaces.py
-index 87d9d524c151dbbcc513f5cf208b1e1f2bbffdbb..9bf95699dd3f4c2c6078b2331fe62d2129dcb572 100644
+index 3d625f3541c85de373e16261eb92dafe219381de..f1a7c2eb5e7358562944db88508224613090181d 100644
 --- a/vllm/model_executor/models/interfaces.py
 +++ b/vllm/model_executor/models/interfaces.py
 @@ -49,6 +49,7 @@ if TYPE_CHECKING:
@@ -4693,15 +4685,15 @@ index 87d9d524c151dbbcc513f5cf208b1e1f2bbffdbb..9bf95699dd3f4c2c6078b2331fe62d21
      from vllm.inputs import PromptType, TokensPrompt
      from vllm.lora.model_manager import LoRAModelManager
      from vllm.model_executor.layers.draft_vocab import DraftVocab
-@@ -1098,7 +1099,7 @@ def is_hybrid(
+@@ -1108,7 +1109,7 @@ def is_hybrid(
  class MixtureOfExperts(Protocol):
      """Check if the model is a mixture of experts (MoE) model."""
-
+ 
 -    expert_weights: MutableSequence[Sequence[Tensor]]
 +    expert_weights: MutableSequence[Sequence["ExpertWeight"]]
      """
      Expert weights saved in this rank.
-
+ 
 diff --git a/vllm/model_executor/offloader/base.py b/vllm/model_executor/offloader/base.py
 index 73449b4d434daaea75e75a1c0c41409b166619b8..6a5a086177fb8c59692bd3ba4a9d4c5a3dbf4508 100644
 --- a/vllm/model_executor/offloader/base.py
@@ -4709,15 +4701,15 @@ index 73449b4d434daaea75e75a1c0c41409b166619b8..6a5a086177fb8c59692bd3ba4a9d4c5a
 @@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
  from collections.abc import Generator
  from typing import TYPE_CHECKING
-
+ 
 +import torch
  import torch.nn as nn
-
+ 
  import vllm.envs as envs
 @@ -91,6 +92,22 @@ class BaseOffloader(ABC):
          """
          return
-
+ 
 +    def maybe_stage(
 +        self, weight: torch.Tensor, num_tokens: int, slot: str
 +    ) -> torch.Tensor:
@@ -4765,21 +4757,21 @@ index 73449b4d434daaea75e75a1c0c41409b166619b8..6a5a086177fb8c59692bd3ba4a9d4c5a
      else:
          return NoopOffloader()
 diff --git a/vllm/model_executor/offloader/uva.py b/vllm/model_executor/offloader/uva.py
-index 39d43aad564b88aa22e8a7e5fbb4cc2bde454320..ee76da463171677e8c68f8dbde68d7451566cf87 100644
+index 444cbf96d0983b2f455f8ab4c703a088565e18dc..6f73dcdcf923da64bea012da7ea6bc63760a0bff 100644
 --- a/vllm/model_executor/offloader/uva.py
 +++ b/vllm/model_executor/offloader/uva.py
 @@ -4,6 +4,7 @@
-
+ 
  from collections.abc import Generator
  from contextlib import nullcontext
 +from typing import TYPE_CHECKING, Any
-
+ 
  import torch
  import torch.nn as nn
 @@ -19,6 +20,182 @@ from vllm.utils.platform_utils import is_uva_available
-
+ 
  logger = init_logger(__name__)
-
+ 
 +if TYPE_CHECKING:
 +    from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import (
 +        CudaExpertStagingBuffer,
@@ -4956,7 +4948,7 @@ index 39d43aad564b88aa22e8a7e5fbb4cc2bde454320..ee76da463171677e8c68f8dbde68d745
 +        buf.copy_(weight, non_blocking=True)
 +        return _stage_view(buf, weight)
 +
-
+ 
  class UVAOffloader(BaseOffloader):
      """Offloader using Unified Virtual Addressing (UVA) for zero-copy access.
 @@ -34,6 +211,9 @@ class UVAOffloader(BaseOffloader):
@@ -4966,9 +4958,9 @@ index 39d43aad564b88aa22e8a7e5fbb4cc2bde454320..ee76da463171677e8c68f8dbde68d745
 +        stage_min_tokens: Resolved `cpu_offload_stage_min_tokens`; steps with
 +            at least this many tokens read fused-MoE expert weights from a
 +            device copy. 0 (or an unresolved "auto") disables it.
-
+ 
      """
-
+ 
 @@ -43,6 +223,8 @@ class UVAOffloader(BaseOffloader):
          self,
          cpu_offload_max_bytes: int,
@@ -5002,16 +4994,16 @@ index 39d43aad564b88aa22e8a7e5fbb4cc2bde454320..ee76da463171677e8c68f8dbde68d745
 +        self, weight: torch.Tensor, num_tokens: int, slot: str
 +    ) -> torch.Tensor:
 +        return self.expert_stager.maybe_stage(weight, num_tokens, slot)
-
+ 
      def wrap_modules(
          self,
 diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
-index 63c98e9da0a4182806e6704e6c08c7186b71e037..fb8282043e0bbc843188fdcbeeea78a8e5764703 100644
+index dbd4063eb76e61330fd89207ecf8408dad7aa622..84102f9bcaa1f7d9693ae47a3750195503158b04 100644
 --- a/vllm/platforms/cuda.py
 +++ b/vllm/platforms/cuda.py
 @@ -260,6 +260,31 @@ def _get_wsl_kernel_version() -> tuple[int, ...] | None:
-
-
+ 
+ 
  class CudaPlatformBase(Platform):
 +    @classmethod
 +    def supports_expert_slot_tiers(cls) -> bool:
@@ -5060,7 +5052,7 @@ index fe824ce88bd3e1a98a201ef3465edd7e4a839d83..842651622368863ede470f68e8371951
 @@ -1398,6 +1402,26 @@ class Platform:
          """Whether this platform can run expert parallel load balancing."""
          return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
-
+ 
 +    @classmethod
 +    def supports_expert_slot_tiers(cls) -> bool:
 +        """Whether `--cpu-offload-per-expert` keeps routed expert slots in
@@ -5103,11 +5095,11 @@ index d99c4df336da74c3e8bcd071f46016b9b26ae36b..040cb8d8162337d5314f9c7678d27c60
 +_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 141
  MEM_HANDLE_TYPE_FABRIC = 0x8
  _IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels/channel*"
-
+ 
 @@ -361,6 +364,52 @@ class CudaVmmDriver(VmmDriver):
          )
          return result == _SUCCESS and bool(flag.value)
-
+ 
 +    def host_numa_node(self, device_index: int) -> int | None:
 +        """Closest host NUMA node when CUDA can map its memory through VMM."""
 +        if not self._device_attribute(
@@ -5158,19 +5150,19 @@ index d99c4df336da74c3e8bcd071f46016b9b26ae36b..040cb8d8162337d5314f9c7678d27c60
          """Return whether the device supports GPUDirect RDMA on VMM allocations."""
          if (capable := self._rdma_capable.get(device_index)) is None:
 diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
-index e2b0f86a6cd3284668b836444a96b9d0c3541392..fff4600bfb9a25893bbd17ac332a1e89aef81055 100644
+index 1a4c46f8d4fe91b84e4b72552f3fa98104dde90d..998df36cd2567c9ec63a4fba278c5ed9cf7812f3 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
 @@ -81,20 +81,13 @@ def _get_dspark_parallel_config(
      )
-
-
+ 
+ 
 -def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
 +def _get_dspark_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
      speculative_config = vllm_config.speculative_config
      assert speculative_config is not None
      draft_model_config = speculative_config.draft_model_config
-
+ 
 -    from vllm.compilation.backends import set_model_tag
 -    from vllm.model_executor.model_loader import get_model
      from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
@@ -5180,7 +5172,7 @@ index e2b0f86a6cd3284668b836444a96b9d0c3541392..fff4600bfb9a25893bbd17ac332a1e89
 -        maybe_share_target_embed,
 -        share_target_lm_head,
 -    )
-
+ 
      draft_attention_backend = _resolve_dspark_attention_backend(
          draft_model_config,
 @@ -105,12 +98,6 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
@@ -5227,6 +5219,6 @@ index e2b0f86a6cd3284668b836444a96b9d0c3541392..fff4600bfb9a25893bbd17ac332a1e89
 +    assert speculative_config is not None
 +    draft_model_config = speculative_config.draft_model_config
 +    draft_vllm_config = _get_dspark_vllm_config(vllm_config)
-
+ 
      with set_model_tag("dspark_head"):
          draft_model = get_model(

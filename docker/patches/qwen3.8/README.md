@@ -117,6 +117,15 @@ and performance figures do not establish a serving configuration for Spark.
 
 ## Integration and refresh
 
+The regular series applies to vLLM `b773ea223c679893dc2d3df842c0953f88a6d888`
+and FlashInfer `cc8fce04be6d1948d0705fd8fec6a755db8f7688`. Patches 07, 08
+and 24 are rebased for the new vLLM source. Dory2 #69214 at
+`abc513cb3e7e17244a694d377bfdea22e1809948` documents how sharing the final
+loop's KV cache affects prefix hits and chunked prefill. Inkling #73631 at
+`593f41fcad6445ac680d862265727268c6df5ce0` merged main with the same stable
+patch ID. The other 13 vendored PR heads match their recorded revisions.
+The closed #54912, #59021 and #60646 backports still apply.
+
 On vLLM `f3068dd7bc7eb2628c27b719caae32db0ee792d3` and FlashInfer
 `63fc08d161e2e1fc0627d95c28ddc8fcd6ff60bd`, all 21 vLLM patches and both
 FlashInfer patches apply. Two vendored PR heads advanced:

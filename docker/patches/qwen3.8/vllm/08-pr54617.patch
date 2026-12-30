@@ -4,7 +4,7 @@ Subject: [PATCH] [Kernel][Quant][MoE] Per-forward NVFP4 W4A4/W4A16 selection for
 Upstream-PR: https://github.com/vllm-project/vllm/pull/54617
 Upstream-Commit: 69d21d81808bcea2de3b97a0b68c97545808a043
 Integration-Base: 8084f0624dba24aba6ebac62d8e10cc00730a0fe
-Refresh-Base: f3068dd7bc7eb2628c27b719caae32db0ee792d3
+Refresh-Base: b773ea223c679893dc2d3df842c0953f88a6d888
 
 Preserve the upstream AMD kernel configuration and MonoKernel documentation.
 
@@ -278,21 +278,21 @@ index 0000000000000000000000000000000000000000..bb58ef9015b5678c21be7faee78073ed
 +    assert err.mean() < 2.5e-1, f"mean rel err {err.mean():.3e}"
 +    assert torch.equal(outs[0], outs[2])
 diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
-index 2792753cad53878b8c16a7e5fd51c6d9cdfc92cc..489339a7581561662603d40c37812d48e7a0aa0a 100644
+index 8d7101d70b38c5c803ccb66c580f474b5a9eb5a6..9351b8487ff6ff81bdfe4a0b652d2ee6e393c95e 100644
 --- a/vllm/config/kernel.py
 +++ b/vllm/config/kernel.py
-@@ -142,6 +142,7 @@ InTreeMoEBackend = Literal[
-     "flashinfer_cutedsl",
+@@ -143,6 +143,7 @@ InTreeMoEBackend = Literal[
+     "flashinfer_batch_invariant",
      "flashinfer_moe_ep_cutedsl",
      "flashinfer_b12x",
 +    "flashinfer_cutile",
      "b12x",
      "flashinfer_moe_ep_mega_deep_gemm",
      "marlin",
-@@ -523,6 +524,17 @@ class KernelConfig:
+@@ -524,6 +525,17 @@ class KernelConfig:
      """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
      `AmdKernelsConfig`."""
-
+ 
 +    nvfp4_moe_dynamic_max_tokens: int = Field(default=0, ge=0)
 +    """With moe_backend="flashinfer_cutile", run NVFP4 routed experts as W4A16
 +    for forwards of at most this many tokens and W4A4 above it. Zero selects
@@ -307,7 +307,7 @@ index 2792753cad53878b8c16a7e5fd51c6d9cdfc92cc..489339a7581561662603d40c37812d48
      moe_backend: MoEBackend = "auto"
      """Backend for MoE expert computation kernels. Out-of-tree platforms can
      add names to the in-tree options:
-@@ -549,6 +561,9 @@ class KernelConfig:
+@@ -553,6 +565,9 @@ class KernelConfig:
        on Blackwell, SiTU activations; requires expert parallelism and NVSHMEM
      - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
        (RTX Pro 6000 / DGX Spark)
@@ -747,7 +747,7 @@ index 0000000000000000000000000000000000000000..61e1ff5e6f934face65d0675f817d382
 +            topk_weights.float().contiguous(),
 +        )
 diff --git a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
-index ac2b9d884dff1e61adf5171118e4758aa0fb72a3..cbd83fec8d268e0c5cde8d8bde538f358ff5c7d0 100644
+index 64bbe8eae21c8b0f4e5160da41c63e07316d2b05..8f3c943e09c273c0ddfb0f99ee0943c68696de16 100644
 --- a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
 +++ b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
 @@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import
@@ -767,9 +767,9 @@ index ac2b9d884dff1e61adf5171118e4758aa0fb72a3..cbd83fec8d268e0c5cde8d8bde538f35
      MARLIN = "MARLIN"
      HUMMING = "HUMMING"
 @@ -136,6 +138,13 @@ def backend_to_kernel_cls(
-
+ 
          return [FlashInferB12xExperts]
-
+ 
 +    elif backend == NvFp4MoeBackend.FLASHINFER_CUTILE:
 +        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutile_moe import (  # noqa: E501
 +            FlashInferCuTileNvfp4Experts,
@@ -825,7 +825,7 @@ index ac2b9d884dff1e61adf5171118e4758aa0fb72a3..cbd83fec8d268e0c5cde8d8bde538f35
          if a13_scale is None or a2_scale is None:
              if not use_a16:
                  raise ValueError("b12x NVFP4 MoE requires activation scales")
-@@ -566,8 +604,10 @@ def make_nvfp4_moe_quant_config(
+@@ -568,8 +606,10 @@ def make_nvfp4_moe_quant_config(
              gemm1_beta=getattr(layer, "swiglu_beta", None),
              gemm1_clamp_limit=swiglu_limit,
          )

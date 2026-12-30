@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #54614] [Kernel] Dynamic NVFP4 W4A4/W4A16 selection with sh
 Upstream-PR: https://github.com/vllm-project/vllm/pull/54614
 Upstream-Commit: 5feaedcf9b4fa18d9e0b817153d681bededdd4d9
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: db7c12f0675337de3af720093f2a18c5e1759f35
+Refresh-Base: b773ea223c679893dc2d3df842c0953f88a6d888
 
 Preserve upstream's removal of the batch-invariant W4A16 test and its imports.
 Keep DeepSeek indexer autotuning alongside dynamic NVFP4 logits warmup.
@@ -16,10 +16,10 @@ BF16-only warmup path.
 Upstream removed Qwen2MoE; do not restore its obsolete model-specific hunk.
 
 diff --git a/.buildkite/test_areas/kernels.yaml b/.buildkite/test_areas/kernels.yaml
-index 43eb5eb02d362585154cfd0edc753f4605b19bed..e4c3dbdd62ffbeeace4e226486ce27bc894f9a21 100644
+index 2dafc12760b2e12a94dc4e9f9768d5fa4d66c5b3..550386ac88f74e0bff40bed4297a262200effb1b 100644
 --- a/.buildkite/test_areas/kernels.yaml
 +++ b/.buildkite/test_areas/kernels.yaml
-@@ -1010,11 +1010,16 @@ steps:
+@@ -1300,11 +1300,16 @@ steps:
  #   - vllm/model_executor/layers/quantization/mxfp4.py
  #   - vllm/model_executor/layers/quantization/utils/b12x_moe.py
  #   - vllm/model_executor/warmup/b12x_warmup.py
@@ -36,7 +36,7 @@ index 43eb5eb02d362585154cfd0edc753f4605b19bed..e4c3dbdd62ffbeeace4e226486ce27bc
  #   - tests/kernels/quantization/test_block_fp8.py
  #   - tests/quantization/reference_mxfp4.py
  #   - tests/quantization/test_auto_round.py
-@@ -1024,6 +1029,13 @@ steps:
+@@ -1314,6 +1319,13 @@ steps:
  #       kernels/quantization/test_block_fp8.py
  #       kernels/moe/test_b12x.py
  #       quantization/test_auto_round.py -k b12x
@@ -47,7 +47,7 @@ index 43eb5eb02d362585154cfd0edc753f4605b19bed..e4c3dbdd62ffbeeace4e226486ce27bc
 +#       -k dynamic_precision
 +#   - pytest -v -s kernels/quantization/test_nvfp4_kernel_selection.py
 +#       model_executor/test_flashinfer_autotune_warmup.py
-
+ 
  # Disabled until helion transitive dependencies are locked.
  # - label: ":nvidia: (H100) Helion Kernels Shard %N"
 diff --git a/benchmarks/kernels/benchmark_nvfp4_dynamic.py b/benchmarks/kernels/benchmark_nvfp4_dynamic.py
@@ -532,10 +532,10 @@ index 0000000000000000000000000000000000000000..6b17169b5860ff547fd689ba57b977e3
 +if __name__ == "__main__":
 +    main()
 diff --git a/tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py b/tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
-index 54dcaa0b97eab2075586f486d500a539371a20e1..c2f571c96ecdff76857b83e5ce6693b428d671d2 100644
+index eed960641292d51b87ae30d57cbdbfcab95d36cb..9ea2e0974ec3b0d8335c53b89bb33426ac3c0e51 100644
 --- a/tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
 +++ b/tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
-@@ -226,3 +226,113 @@ def test_flashinfer_cutedsl_nvfp4_w4a16_linear(
+@@ -228,3 +228,113 @@ def test_flashinfer_cutedsl_nvfp4_w4a16_linear(
      expected = F.linear(x, weight_ref)
      assert output.shape == (m, n)
      torch.testing.assert_close(output, expected, atol=1e-1, rtol=1e-1)
@@ -656,7 +656,7 @@ index 01b225f6dbf1ef5d4da3d7736fa0da5b2310ade6..5a9bdf2c9ae1c9546c82faabbc8a0e2b
 @@ -6,6 +6,8 @@ import json
  from contextlib import ExitStack, contextmanager
  from unittest.mock import patch
-
+ 
 +from collections.abc import Callable
 +
  import pytest
@@ -664,8 +664,8 @@ index 01b225f6dbf1ef5d4da3d7736fa0da5b2310ade6..5a9bdf2c9ae1c9546c82faabbc8a0e2b
  from compressed_tensors.transform import TransformArgs, TransformScheme
 @@ -49,6 +51,10 @@ W4A4_KERNELS_ON_SM12X = (
  )
-
-
+ 
+ 
 +def _constant_support(available: bool) -> Callable[[int], bool]:
 +    return lambda cc: available
 +
@@ -767,27 +767,29 @@ index 01b225f6dbf1ef5d4da3d7736fa0da5b2310ade6..5a9bdf2c9ae1c9546c82faabbc8a0e2b
 +    if not supported:
 +        assert "flashinfer_cutlass" in reason
 diff --git a/tests/model_executor/test_flashinfer_autotune_warmup.py b/tests/model_executor/test_flashinfer_autotune_warmup.py
-index 80f2ee6915a7518d0b9fd330433771cf4887f7ad..db29e5d2f3d030da968d57d83d8bf3e260d942b2 100644
+index 9e858251b1739686e60f275d7a64891eb09d933c..ff432cf6ac8a36fde5cc6086c106a94178c2d7f0 100644
 --- a/tests/model_executor/test_flashinfer_autotune_warmup.py
 +++ b/tests/model_executor/test_flashinfer_autotune_warmup.py
-@@ -174,11 +174,12 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
+@@ -174,13 +174,14 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
      return moe
-
-
+ 
+ 
 -def _make_runner(modules, *, max_tokens: int = 8192):
 +def _make_runner(modules, *, max_tokens: int = 8192, linear_backend: str = "auto"):
      """Create a runner carrying only the state used by FlashInfer warmup."""
+     parallel_config = ParallelConfig()
      return SimpleNamespace(
+         parallel_config=parallel_config,
          scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
          vllm_config=SimpleNamespace(
 +            kernel_config=SimpleNamespace(linear_backend=linear_backend),
              model_config=None,
              attention_config=SimpleNamespace(hisparse_config=None),
-             parallel_config=SimpleNamespace(
-@@ -904,6 +905,74 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+             parallel_config=parallel_config,
+@@ -902,6 +903,74 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
      assert key(elastic_a) == key(elastic_b)
-
-
+ 
+ 
 +@pytest.mark.parametrize(
 +    "linear_cutoff,silu_cutoff,max_tokens,expected",
 +    [
@@ -858,12 +860,12 @@ index 80f2ee6915a7518d0b9fd330433771cf4887f7ad..db29e5d2f3d030da968d57d83d8bf3e2
 +
  def _autotune_model_config(model_dir: Path, model_family: str, **model_kwargs):
      from transformers import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
-
+ 
 diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
-index 48a29477..86adf53e 100644
+index 9f21b291a85bce8363f54b1f2e5ee9789b152437..8d7101d70b38c5c803ccb66c580f474b5a9eb5a6 100644
 --- a/vllm/config/kernel.py
 +++ b/vllm/config/kernel.py
-@@ -301,6 +301,7 @@ LinearBackend = Literal[
+@@ -305,6 +305,7 @@ LinearBackend = Literal[
      "cutlass",
      "flashinfer_cutlass",
      "flashinfer_cutedsl",
@@ -871,10 +873,10 @@ index 48a29477..86adf53e 100644
      "flashinfer_trtllm",
      "flashinfer_cudnn",
      "flashinfer_b12x",
-@@ -401,6 +402,18 @@ class KernelConfig:
+@@ -449,6 +450,18 @@ class KernelConfig:
      v0.34.0. Kernels will be selected by the platform, as for other custom ops.
      """
-
+ 
 +    nvfp4_dynamic_max_tokens: int = Field(default=0, ge=0, le=16)
 +    """NVFP4 A16 cutoff. Zero selects W4A4 for every call."""
 +
@@ -891,13 +893,13 @@ index 48a29477..86adf53e 100644
      """Benchmark FlashInfer kernel implementations during warmup and use the
      fastest. Enabled by default except at `-O0`; disable for faster startup."""
 diff --git a/vllm/model_executor/kernels/linear/__init__.py b/vllm/model_executor/kernels/linear/__init__.py
-index cd32cde34f92166fbe1b1c285f0373a97601af6a..ea0142061efa2ad0d7fc4537b7b1a95676f3412f 100644
+index 4c482edf2458ed96ca62adcb849af9958e833fc8..3cb90b846955254c52e48cd9b62a64564ad898ed 100644
 --- a/vllm/model_executor/kernels/linear/__init__.py
 +++ b/vllm/model_executor/kernels/linear/__init__.py
-@@ -1383,6 +1383,15 @@ def init_nvfp4_linear_kernel(
+@@ -1258,6 +1258,15 @@ def init_nvfp4_linear_kernel(
          elif not prefers_humming(compute_capability):
              force_kernel = MarlinNvFp4LinearKernel
-
+ 
 +    if linear_backend == "nvfp4_dynamic":
 +        from .nvfp4.dynamic import DynamicNvFp4LinearKernel
 +
@@ -1309,10 +1311,10 @@ index 0000000000000000000000000000000000000000..15b2a4870acee673cebbe135b74cbe4f
 +        )
 +    return candidate
 diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
-index 7038adc676b4b1f70b9a9302d24882744337e904..ae388b8436441875d8a953de6aaf200e9056a103 100644
+index 5ba335ceb842e5d14a530ba42c3357a33533da26..6077183b2feb5301fcf11afccf1a283b0eb29e29 100644
 --- a/vllm/model_executor/warmup/kernel_warmup.py
 +++ b/vllm/model_executor/warmup/kernel_warmup.py
-@@ -448,6 +448,19 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
+@@ -477,6 +477,19 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
      max_tokens = runner.scheduler_config.max_num_batched_tokens
      # Tune the widest bucket set first so bounded passes reuse its configs.
      token_counts = [max_tokens]
@@ -1331,8 +1333,8 @@ index 7038adc676b4b1f70b9a9302d24882744337e904..ae388b8436441875d8a953de6aaf200e
 +            token_counts.append(min(cutoff, max_tokens))
      token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
      return tuple(dict.fromkeys(token_counts))
-
-@@ -546,11 +559,21 @@ def _run_flashinfer_autotune_dummy_runs(
+ 
+@@ -577,13 +590,23 @@ def _run_flashinfer_autotune_dummy_runs(
          # Round M up to match serving-time bucket selection for non-bucket M.
          # See https://github.com/flashinfer-ai/flashinfer/issues/5450
          with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
@@ -1355,3 +1357,5 @@ index 7038adc676b4b1f70b9a9302d24882744337e904..ae388b8436441875d8a953de6aaf200e
 +                            torch.rand_like(sample_hidden_states)
 +                        )
              autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+ 
+ 
