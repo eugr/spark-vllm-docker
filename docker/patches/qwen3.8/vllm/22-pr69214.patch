@@ -2,15 +2,15 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: abc513cb3e7e17244a694d377bfdea22e1809948
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: b773ea223c679893dc2d3df842c0953f88a6d888
+Refresh-Base: 9d63e1a5c4216c4f4eddfacec29d8f6e174a3b89
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
 diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
-index 477dba0a22a7f73d4583d7ae098efb5825872291..e1770c1a4b6ccc990e79cd401878b124b1c3241b 100644
+index 31e1d6717e74105643f6f85eb13738313eab2566..b62b7bb4869fbb75b43d0eb6ff1acb86ca769aca 100644
 --- a/.buildkite/test_areas/models_basic.yaml
 +++ b/.buildkite/test_areas/models_basic.yaml
-@@ -268,6 +268,28 @@ steps:
+@@ -295,6 +295,28 @@ steps:
          tests/models/ergo/test_amd_kernels_routes.py
        - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
  
@@ -39,7 +39,7 @@ index 477dba0a22a7f73d4583d7ae098efb5825872291..e1770c1a4b6ccc990e79cd401878b124
  - label: ":nvidia: (B200) Inkling"
    key: inkling-unit-tests-b200
    automatic_shard: true
-@@ -824,6 +846,8 @@ steps:
+@@ -851,6 +873,8 @@ steps:
    - tests/models/test_qwen3_5_mtp_config.py
    - tests/models/test_qwen3_5.py
    - tests/models/test_dory.py
@@ -48,7 +48,7 @@ index 477dba0a22a7f73d4583d7ae098efb5825872291..e1770c1a4b6ccc990e79cd401878b124
    - tests/models/test_alice_ai.py
    - tests/models/test_alice_ai_config.py
    - tests/models/test_indexer_logits_dtype_config.py
-@@ -868,6 +892,10 @@ steps:
+@@ -895,6 +919,10 @@ steps:
        tests/models/test_dspark_mla.py
        tests/models/transformers/test_layer_registry.py
        tests/models/test_dory.py
@@ -60,7 +60,7 @@ index 477dba0a22a7f73d4583d7ae098efb5825872291..e1770c1a4b6ccc990e79cd401878b124
        tests/models/test_alice_ai_config.py
        tests/models/test_indexer_logits_dtype_config.py
 diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
-index f17f9be21cb5975c7c7a8a2d098cb80cd951aaa9..1188b0bd1e3748f481ba0abffdede4fa08cf1e2a 100644
+index efff97ff8d921520594abe5c2d47eec68e2a5ad9..991275389de1979f911e2498e601be2831327a2b 100644
 --- a/docs/models/supported_models.md
 +++ b/docs/models/supported_models.md
 @@ -402,6 +402,7 @@ th {
@@ -70,7 +70,7 @@ index f17f9be21cb5975c7c7a8a2d098cb80cd951aaa9..1188b0bd1e3748f481ba0abffdede4fa
 +| `Dory2ForCausalLM` | Dory2.0 | `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` | | |
  | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
  | `EkaV1ForCausalLM` | EKA-1 | `soketlabs/EKA-1`, etc. | | ✅︎ |
- | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | ✅︎ | |
+ | `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | ✅︎ | ✅︎ |
 diff --git a/tests/kernels/mamba/test_gated_delta_product.py b/tests/kernels/mamba/test_gated_delta_product.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd8027924d050f0
@@ -403,7 +403,7 @@ index 0000000000000000000000000000000000000000..e3cb2f0db0e6fb463577b6ed0dd80279
 +    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
 +    torch.testing.assert_close(state, reference, atol=2e-2, rtol=2e-2)
 diff --git a/tests/models/registry.py b/tests/models/registry.py
-index ef541748058c641055c3185ad1f3bfad3653b3af..02d1e5e97ecffcd5a1073ae6dc12a022a7f90e3c 100644
+index 2b5764222b8605d6e1af736d37b4f806b751974b..3190a1ce25fa602c8067c425c5a5b16a93c3b819 100644
 --- a/tests/models/registry.py
 +++ b/tests/models/registry.py
 @@ -293,6 +293,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
@@ -1302,7 +1302,7 @@ index 7700f1ebbc558ed708ba9e739e8417154e04ce90..af2eb0cf1cbd29e160a74006e6cb997c
              enable_return_routed_experts=enabled, object_key_prefix=key_prefix
          ),
 diff --git a/tests/v1/cudagraph/test_cudagraph_manager.py b/tests/v1/cudagraph/test_cudagraph_manager.py
-index 9d3e3a600b6764d53997f1995a1591f74ec77140..cbd5d5fefb553250433bda685e4096f94021580b 100644
+index d0f710f7b14e7a6325866647e599723436d1d94e..9b0bd70bd69d0b50727de48bd574bbe6237e3dde 100644
 --- a/tests/v1/cudagraph/test_cudagraph_manager.py
 +++ b/tests/v1/cudagraph/test_cudagraph_manager.py
 @@ -520,6 +520,9 @@ def test_capture_inputs_match_execute_model(
@@ -1334,10 +1334,10 @@ index a13079c3a619d9f088397e94616194a23a7f00b3..5e1879357674ec11aa0a9dbf0cf5bed2
      assert (
          cgu._extrapolate_full_graph_memory([100 * mib, 20 * mib], 5)
 diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
-index 74e1245f77830eb7a6ccd5f56cf7a3819d261c06..67b61aa2bca69d906d51b3f1a4a76b27edd26c37 100644
+index bb6510ef6d2183babdc6a74fd5794f613b480efc..b0a73c1a1148748bd864d9b9ceb75eccf861aedd 100644
 --- a/vllm/config/compilation.py
 +++ b/vllm/config/compilation.py
-@@ -960,6 +960,7 @@ class CompilationConfig:
+@@ -961,6 +961,7 @@ class CompilationConfig:
          "vllm::zaya_ar_decode_attention",
          "vllm::linear_attention",
          "vllm::qwen_gdn_attention_core",
@@ -4628,7 +4628,7 @@ index 0000000000000000000000000000000000000000..57ba8f8de66e331a4a7ca2a004619512
 +            loaded.add(name)
 +        return loaded
 diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
-index 2553419f7e8659eef00c1fdea7f4f1bcd63dede4..45effefd6f95753724c45d3843bc28b229f7bf22 100644
+index f8791f64a9ace7336eddec70c59190d228b68821..45602cca264469559d2ebe147edd91290218d24a 100644
 --- a/vllm/model_executor/models/registry.py
 +++ b/vllm/model_executor/models/registry.py
 @@ -98,6 +98,7 @@ _TEXT_GENERATION_MODELS = {
@@ -4858,10 +4858,10 @@ index cb503be09935d60578ebddb4e0b310393594218b..869493eb780b325a5560fcfaa2503881
              non_spec_state_indices_tensor=non_spec_state_indices_tensor,
              spec_sequence_masks=spec_sequence_masks,
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c7c531ae5aa5aa5f95575c44a58b81eeca494f4c..4d37afa5211003f68744c92d62beea649fc63e23 100644
+index cf6b22f85473073e078ac7f6a9a0dce3a359399e..e45315840415bbe097ff77b1e3b4ca2f14877206 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -1351,6 +1351,17 @@ class EngineCore:
+@@ -1352,6 +1352,17 @@ class EngineCore:
                  warn_watermarking_override()
              params.watermarking = True
  
@@ -5053,7 +5053,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
  
  def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
-index 98cc5b05ccd9b75fdfc7e83b0e6250f88f3878e7..fb2eb7bc4d629eb31f1e905954f8b78695360652 100644
+index 3c17d6d8de1d2fe88589f4a132cc822293b2bffe..a4ce873d8e44812b8fa569705ffaefab0307addc 100644
 --- a/vllm/v1/worker/gpu/model_states/interface.py
 +++ b/vllm/v1/worker/gpu/model_states/interface.py
 @@ -1,6 +1,7 @@

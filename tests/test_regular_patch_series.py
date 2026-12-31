@@ -944,7 +944,6 @@ class PatchSeriesTests(unittest.TestCase):
         runner.req_states = SimpleNamespace(
             draft_tokens=torch.tensor([[1, 2, 3, 4], [5, 6, -1, -1]]),
         )
-        runner.draft_early_exit = None
         runner.model_state = SimpleNamespace(
             num_new_sampled_tokens_per_step=1, take_draft_counts=lambda batch: None,
         )
@@ -953,10 +952,14 @@ class PatchSeriesTests(unittest.TestCase):
             cu_num_logits=torch.tensor([0, 2, 4]),
             num_draft_tokens_per_req=np.array([1, 1]),
         )
+        num_sampled = torch.tensor([3, 1])
         for enabled, expected in ((False, [2, 4]), (True, [2, 3])):
             stop = SimpleNamespace(num_verifiable_drafts=Mock(return_value=np.array([2, 3])))
-            runner.speculator = SimpleNamespace(confidence_stop=stop if enabled else None)
-            drafted, verified = runner._get_num_drafted_and_verified(batch)
+            runner.speculator = SimpleNamespace(
+                confidence_stop=stop if enabled else None,
+                num_drafted_per_req=torch.tensor([4, 1]),
+            )
+            drafted, verified = runner._get_num_drafted_and_verified(batch, num_sampled)
             self.assertEqual(drafted.tolist(), expected)
             self.assertEqual(verified.tolist(), [1, 1])
             if enabled:
@@ -966,7 +969,7 @@ class PatchSeriesTests(unittest.TestCase):
         for speculator, counts in ((None, np.array([1, 1])), (object(), None)):
             runner.speculator = speculator
             batch.num_draft_tokens_per_req = counts
-            self.assertEqual(runner._get_num_drafted_and_verified(batch), (None, None))
+            self.assertEqual(runner._get_num_drafted_and_verified(batch, num_sampled), (None, None))
 
     def test_flashinfer_margin_preserves_tie_confirmation_and_selection_record(self):
         _, updated = self.apply_upstream_excerpt(

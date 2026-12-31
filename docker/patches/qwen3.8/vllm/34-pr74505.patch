@@ -1,7 +1,7 @@
 Subject: [PATCH] [PR #74505] [Offloader] Offload nn.ModuleList items that make_layers never reaches
 Upstream-PR: https://github.com/vllm-project/vllm/pull/74505
 Upstream-Commit: 2f675bfbfd58db7ee60cc4778b50e264b0745d9a
-Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+Refresh-Base: 9d63e1a5c4216c4f4eddfacec29d8f6e174a3b89
 
 diff --git a/tests/basic_correctness/cpu_offload/test_cpu_offload.py b/tests/basic_correctness/cpu_offload/test_cpu_offload.py
 index 3dd7555cd51cf079271d44c95fb1039912fd9b60..da26e232df0198913d6e9fbed98d3f305ca8b668 100644
@@ -9,7 +9,7 @@ index 3dd7555cd51cf079271d44c95fb1039912fd9b60..da26e232df0198913d6e9fbed98d3f30
 +++ b/tests/basic_correctness/cpu_offload/test_cpu_offload.py
 @@ -8,12 +8,15 @@ import torch
  import torch.nn as nn
-
+ 
  import vllm.envs as envs
 +from vllm.model_executor.model_loader.utils import offload_module_list_items
 +from vllm.model_executor.models.utils import no_init_weights
@@ -22,11 +22,11 @@ index 3dd7555cd51cf079271d44c95fb1039912fd9b60..da26e232df0198913d6e9fbed98d3f30
 +from vllm.model_executor.offloader.uva import defer_module_list_offload
  from vllm.platforms import current_platform
  from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
+ 
 @@ -185,6 +188,60 @@ def test_uva_fallback_stages_shared_weights(uva_fallback):
          torch.testing.assert_close(layer(x), expected)
-
-
+ 
+ 
 +def _blocks() -> nn.ModuleList:
 +    return nn.ModuleList(nn.Sequential(nn.Linear(64, 64)) for _ in range(2))
 +
@@ -86,8 +86,8 @@ index 3dd7555cd51cf079271d44c95fb1039912fd9b60..da26e232df0198913d6e9fbed98d3f30
      [
 @@ -304,6 +361,52 @@ def test_tower_weight_offloading(
          envs.disable_envs_cache()
-
-
+ 
+ 
 +def test_module_list_weight_offloading(vllm_runner, monkeypatch):
 +    """`cpu_offload_params` must reach layers a model builds in its own
 +    `nn.ModuleList` instead of `make_layers`.
@@ -138,19 +138,19 @@ index 3dd7555cd51cf079271d44c95fb1039912fd9b60..da26e232df0198913d6e9fbed98d3f30
      ("model", "tied"),
      [("vllm/tiny-random-LlamaForCausalLM", False), ("Qwen/Qwen3.5-0.8B", True)],
 diff --git a/vllm/model_executor/model_loader/utils.py b/vllm/model_executor/model_loader/utils.py
-index 658eb2f40b4464a8ae104fba3136fccfaf97d6bb..8d0923c6fb9db0c27756f21519648e890c0579d3 100644
+index a5863ddb21e9f309695760e11437ead252c6dee5..18b206b6c42cbd3a35503a0adac321300292a59b 100644
 --- a/vllm/model_executor/model_loader/utils.py
 +++ b/vllm/model_executor/model_loader/utils.py
 @@ -11,6 +11,7 @@ from typing import Any, assert_never
-
+ 
  import torch
  from torch import nn
 +from torch.nn.modules.module import register_module_module_registration_hook
-
+ from torch.nn.parameter import UninitializedParameter
+ 
  import vllm.envs as envs
- from vllm.config import (
-@@ -106,7 +107,10 @@ def initialize_model(
-     all_params = [param.name for param in signatures.parameters.values()]
+@@ -113,7 +114,10 @@ def initialize_model(
+     )
      if "vllm_config" in all_params and "prefix" in all_params:
          # new-style model class
 -        with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
@@ -161,7 +161,7 @@ index 658eb2f40b4464a8ae104fba3136fccfaf97d6bb..8d0923c6fb9db0c27756f21519648e89
              model = model_class(vllm_config=vllm_config, prefix=prefix)
              build_target_embed_for_drafter(model, vllm_config, prefix)
              maybe_offload_embeddings(model, prefix)
-@@ -140,7 +144,10 @@ def initialize_model(
+@@ -147,7 +151,10 @@ def initialize_model(
          kwargs["lora_config"] = vllm_config.lora_config
      if "scheduler_config" in all_params:
          kwargs["scheduler_config"] = vllm_config.scheduler_config
@@ -172,11 +172,11 @@ index 658eb2f40b4464a8ae104fba3136fccfaf97d6bb..8d0923c6fb9db0c27756f21519648e89
 +    ):
          model = model_class(**kwargs)
          maybe_offload_embeddings(model, prefix)
-         record_metadata_for_reloading(model)
-@@ -148,6 +155,52 @@ def initialize_model(
+         record_metadata_for_reloading(model, restore_device=restore_device)
+@@ -155,6 +162,52 @@ def initialize_model(
      return model
-
-
+ 
+ 
 +@contextmanager
 +def offload_module_list_items():
 +    """Offload `nn.ModuleList` items through UVA as they are added.
@@ -225,7 +225,7 @@ index 658eb2f40b4464a8ae104fba3136fccfaf97d6bb..8d0923c6fb9db0c27756f21519648e89
 +
  def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
      """Offload the input embeddings `cpu_offload_params` selects through UVA.
-
+ 
 diff --git a/vllm/model_executor/models/interfaces.py b/vllm/model_executor/models/interfaces.py
 index f1a7c2eb5e7358562944db88508224613090181d..b23ee33625dec2658ac443e6ade23e60db04a81a 100644
 --- a/vllm/model_executor/models/interfaces.py
@@ -235,13 +235,13 @@ index f1a7c2eb5e7358562944db88508224613090181d..b23ee33625dec2658ac443e6ade23e60
          from vllm.distributed import get_pp_group
          from vllm.model_executor.offloader import get_offloader
 +        from vllm.model_executor.offloader.uva import defer_module_list_offload
-
+ 
          from .utils import StageMissingLayer, collect_children, no_init_weights
-
+ 
 @@ -430,18 +431,19 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
-
+ 
          mm_config = vllm_config.model_config.get_multimodal_config()
-
+ 
 -        with collect_children(self, targets=targets) as children_names:  # noqa: SIM117
 -            with (
 -                no_init_weights(
@@ -267,9 +267,9 @@ index f1a7c2eb5e7358562944db88508224613090181d..b23ee33625dec2658ac443e6ade23e60
 +            else nullcontext(),
 +        ):
 +            yield
-
+ 
          self._tower_model_names += tuple(children_names)
-
+ 
 diff --git a/vllm/model_executor/models/utils.py b/vllm/model_executor/models/utils.py
 index 98e9dd7c10f98eddb7ae44027d05fec289714303..21b8c42c126cfaa771ebceb01c6dbfe2f9695e32 100644
 --- a/vllm/model_executor/models/utils.py
@@ -284,7 +284,7 @@ index 98e9dd7c10f98eddb7ae44027d05fec289714303..21b8c42c126cfaa771ebceb01c6dbfe2
  from vllm.utils.math_utils import cdiv
 @@ -1021,10 +1022,10 @@ def no_init_weights(
      else:
-
+ 
          def hook(module_: nn.Module, name: str, submodule: nn.Module):
 -            if isinstance(module_, targets):
 +            if isinstance(module_, targets) or isinstance(submodule, targets):
@@ -293,7 +293,7 @@ index 98e9dd7c10f98eddb7ae44027d05fec289714303..21b8c42c126cfaa771ebceb01c6dbfe2
              if isinstance(submodule, targets):
 -                submodule.to("meta")  # Free memory
                  return placeholder(submodule)
-
+ 
              return submodule
 @@ -1129,19 +1130,21 @@ def make_layers(
      """
@@ -301,11 +301,11 @@ index 98e9dd7c10f98eddb7ae44027d05fec289714303..21b8c42c126cfaa771ebceb01c6dbfe2
      from vllm.distributed.utils import get_pp_indices
 -    from vllm.model_executor.offloader import get_offloader
 +    from vllm.model_executor.offloader.uva import defer_module_list_offload
-
+ 
      start_layer, end_layer = get_pp_indices(
          num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
      )
-
+ 
 -    modules = torch.nn.ModuleList(
 -        [PPMissingLayer() for _ in range(start_layer)]
 -        + get_offloader().wrap_modules(
@@ -321,9 +321,9 @@ index 98e9dd7c10f98eddb7ae44027d05fec289714303..21b8c42c126cfaa771ebceb01c6dbfe2
          )
 -        + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
 -    )
-
+ 
      return start_layer, end_layer, modules
-
+ 
 diff --git a/vllm/model_executor/offloader/base.py b/vllm/model_executor/offloader/base.py
 index 6a5a086177fb8c59692bd3ba4a9d4c5a3dbf4508..dcdf3a020cd842c0e2021663e5c24418790c3856 100644
 --- a/vllm/model_executor/offloader/base.py
@@ -331,7 +331,7 @@ index 6a5a086177fb8c59692bd3ba4a9d4c5a3dbf4508..dcdf3a020cd842c0e2021663e5c24418
 @@ -108,6 +108,11 @@ class BaseOffloader(ABC):
          made ahead of time (prefetch) must be made again."""
          pass
-
+ 
 +    def discard(self, module: nn.Module) -> None:  # noqa: B027
 +        """Release the budget held by `module`'s offloaded parameters, which the
 +        caller is about to drop."""
@@ -346,18 +346,18 @@ index 6f73dcdcf923da64bea012da7ea6bc63760a0bff..c23b4b438b0b4add384f1dd0787a643a
 +++ b/vllm/model_executor/offloader/uva.py
 @@ -3,7 +3,8 @@
  """UVA-based CPU offloading using Unified Virtual Addressing."""
-
+ 
  from collections.abc import Generator
 -from contextlib import nullcontext
 +from contextlib import contextmanager, nullcontext
 +from contextvars import ContextVar
  from typing import TYPE_CHECKING, Any
-
+ 
  import torch
 @@ -197,6 +198,26 @@ class UVAExpertStager:
          return _stage_view(buf, weight)
-
-
+ 
+ 
 +_module_list_offload_deferred = ContextVar(
 +    "module_list_offload_deferred", default=False
 +)
@@ -380,11 +380,11 @@ index 6f73dcdcf923da64bea012da7ea6bc63760a0bff..c23b4b438b0b4add384f1dd0787a643a
 +
  class UVAOffloader(BaseOffloader):
      """Offloader using Unified Virtual Addressing (UVA) for zero-copy access.
-
+ 
 @@ -288,6 +309,11 @@ class UVAOffloader(BaseOffloader):
              f".{param}." in f".{param_name}." for param in self.cpu_offload_params
          )
-
+ 
 +    def discard(self, module: nn.Module) -> None:
 +        for p in module.parameters():
 +            if getattr(p, "_vllm_is_uva_offloaded", False) and not p.is_meta:
