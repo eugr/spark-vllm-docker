@@ -203,13 +203,15 @@ import errno
 import os
 from pathlib import Path
 
-original_symlink = os.symlink
-def limited_symlink(src, dst, *args, **kwargs):
-    if Path(dst).is_relative_to(os.environ["TEST_NO_SYMLINK_ROOT"]):
+# Python 3.10's pathlib caches os.symlink at import time. Intercept the
+# Path operation used by the probe on every supported interpreter.
+original_symlink = Path.symlink_to
+def limited_symlink(self, target, target_is_directory=False):
+    if self.is_relative_to(os.environ["TEST_NO_SYMLINK_ROOT"]):
         code = getattr(errno, os.environ["TEST_SYMLINK_ERRNO"])
-        raise OSError(code, os.strerror(code), str(dst))
-    return original_symlink(src, dst, *args, **kwargs)
-os.symlink = limited_symlink
+        raise OSError(code, os.strerror(code), str(self))
+    return original_symlink(self, target, target_is_directory=target_is_directory)
+Path.symlink_to = limited_symlink
 ''')
         self.env["PYTHONPATH"] = str(hook)
         self.env["TEST_NO_SYMLINK_ROOT"] = str(self.backup)
