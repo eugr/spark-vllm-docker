@@ -1,0 +1,214 @@
+Subject: [PATCH] Enable tiered CuTe-DSL MXFP4 experts for Mistral 5
+Refresh-Base: a072c124bf6ad490609466d358139f2653c2b32b
+SPDX-License-Identifier: Apache-2.0
+
+Count routed layers in hybrid models when splitting the host budget.
+Release unused CUDA allocator blocks before mapping the expert slots.
+Keep the packed weights and scale tiles together during EPLB moves.
+
+For Mistral 5 on the tested vLLM revision, also apply vLLM PR #76062
+to enable EPLB for the target while keeping the MTP draft untiered.
+
+Hybrid layer counting follows https://github.com/dbotwinick/vllm/pull/2.
+Use --apply-preset-vllm-prs --apply-vllm-pr 76062 on the pinned base.
+
+diff --git a/tests/model_executor/offloader/test_expert_slot_tiers.py b/tests/model_executor/offloader/test_expert_slot_tiers.py
+index 012d11e7ba9a5b95085623036023cf0c748af6cf..5273f80329c84ec6d83361151ad70d8c2f42ef4b 100644
+--- a/tests/model_executor/offloader/test_expert_slot_tiers.py
++++ b/tests/model_executor/offloader/test_expert_slot_tiers.py
+@@ -5,15 +5,38 @@ the flag, a budget, UVA and a platform that implements the tiers, and only
+ with EPLB, which places the experts."""
+
+ import pytest
++from transformers import PreTrainedConfig
+
+ import vllm.config.parallel as parallel_config_module
+ from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+ from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffloadConfig
+ from vllm.config.parallel import EPLBConfig
+ from vllm.model_executor.layers.fused_moe import expert_slot_tiers as est
++from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import _num_moe_layers
++from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (
++    FlashInferCuteDSLMxfp4Experts,
++)
+ from vllm.platforms.interface import Platform, PlatformEnum
+
+
++@pytest.mark.parametrize(
++    ("layout", "expected"),
++    [
++        ({"first_k_dense_replace": 1}, 3),
++        ({"ffn_layer_types": ["dense", "moe", "dense", "moe"]}, 2),
++        ({"hybrid_layer_pattern": "M-ME*EM-"}, 2),
++        ({"hybrid_override_pattern": "MEM*E"}, 2),
++    ],
++)
++def test_cuda_tiers_budget_only_moe_layers(layout, expected):
++    assert _num_moe_layers(PreTrainedConfig(num_hidden_layers=4, **layout)) == expected
++
++
++def test_cuda_tiers_reject_unsupported_moe_frequency():
++    with pytest.raises(ValueError, match="consecutive MoE decoder layers"):
++        _num_moe_layers(PreTrainedConfig(num_hidden_layers=4, moe_layer_freq=2))
++
++
+ def _config(gb=1.0, per_expert=True, **kwargs) -> OffloadConfig:
+     uva = UVAOffloadConfig(cpu_offload_gb=gb, cpu_offload_per_expert=per_expert)
+     return OffloadConfig(uva=uva, **kwargs)
+@@ -49,6 +72,7 @@ class _NoTierPlatform(_TierPlatform):
+ def tiered(monkeypatch):
+     monkeypatch.setattr(est, "current_platform", _TierPlatform())
+     monkeypatch.setattr(parallel_config_module, "current_platform", _TierPlatform())
++    monkeypatch.setattr("vllm.config.vllm.current_platform", _TierPlatform())
+     monkeypatch.setattr(
+         "vllm.utils.platform_utils.is_uva_available", lambda: True, raising=True
+     )
+@@ -131,3 +155,43 @@ def test_the_platform_decides_per_layer(tiered):
+         assert est.maybe_expert_slot_tiers("layer", None, None, None, {}) is tiers
+     with set_current_vllm_config(_vllm_config(_config(per_expert=False), eplb=False)):
+         assert est.maybe_expert_slot_tiers("layer", None, None, None, {}) is None
++
++
++def test_cutedsl_mxfp4_eplb_requires_single_rank_tiers(tiered):
++    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
++
++    supports = FlashInferCuteDSLMxfp4Experts._supports_parallel_config
++    parallel = FusedMoEParallelConfig.make_no_parallel()
++    assert supports(parallel)
++    parallel.enable_eplb = True
++    assert not supports(parallel)
++    with set_current_vllm_config(_vllm_config(_config(), eplb=True)):
++        assert supports(parallel)
++        parallel.ep_size = 2
++        assert not supports(parallel)
++
++
++def test_cutedsl_mxfp4_rebalance_updates_live_packed_weights_and_scales():
++    import torch
++
++    from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import CudaExpertTiers
++
++    layer = torch.nn.Module()
++    packed = torch.zeros(4, 256, 128, dtype=torch.uint8)
++    scales = torch.arange(4 * 256 * 8, dtype=torch.uint8).view(4, 256, 8)
++    w1, w2, s1, s2, _, _ = FlashInferCuteDSLMxfp4Experts.prepare_mxfp4_weights(
++        layer, packed, packed.clone(), scales, scales.clone(), None, None, None
++    )
++    layer.w13_weight, layer.w2_weight = w1, w2
++    layer.w13_weight_scale, layer.w2_weight_scale = s1, s2
++    layer.expert_tiers = CudaExpertTiers(num_slots=4, host_budget=0)
++    layer.expert_tiers.num_fast = 3
++    weights = FlashInferCuteDSLMxfp4Experts.eplb_expert_weights(layer)
++    assert weights is not None and len(weights) == 4
++    for weight, tensor in zip(weights, (w1, w2, s1, s2)):
++        assert weight.tier_sizes == (3, 1)
++        assert weight[0].data_ptr() == tensor.data_ptr()
++        weight[3].fill_(17)
++        expert_axis = -1 if tensor.ndim == 6 else 0
++        assert torch.all(tensor.select(expert_axis, 3) == 17)
++        assert not torch.all(tensor.select(expert_axis, 2) == 17)
+diff --git a/vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py b/vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py
+index d0d2f194ec1f275e89eccf0119c4f299cf615944..3b5a6de2dea9e1d7ff1789d4fa67819d723f4e5a 100644
+--- a/vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py
++++ b/vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py
+@@ -264,12 +264,17 @@ class CudaExpertTiers(ExpertSlotTiers):
+         if num_slow == 0:
+             self.hbm_bytes = row_bytes * self.num_slots
+             return
++        device = params[0].device
++        if device.type != "cuda" or any(p.device != device for p in params):
++            raise ValueError("CUDA tiers require weights on the same CUDA device")
++        assert device.index is not None
++        # VMM cannot reuse cached PyTorch blocks from earlier layers.
++        torch.accelerator.synchronize(device)
++        torch.accelerator.empty_cache()
+         host_bytes = hbm_bytes = 0
+         for name, param in zip(names, params):
+-            if param.device.type != "cuda" or param.device.index is None:
+-                raise ValueError("CUDA tiers require weights on a CUDA device")
+             allocation = MixedExpertAllocation(
+-                tuple(param.shape), param.dtype, self.num_fast, param.device.index
++                tuple(param.shape), param.dtype, self.num_fast, device.index
+             )
+             data = allocation.tensor()
+             data.copy_(param.data)
+@@ -327,6 +332,22 @@ class CudaExpertTiers(ExpertSlotTiers):
+         ]
+
+
++def _num_moe_layers(hf: Any) -> int:
++    ffn_layer_types = getattr(hf, "ffn_layer_types", None)
++    if ffn_layer_types is not None:
++        count = sum(layer_type == "moe" for layer_type in ffn_layer_types)
++        if count > 0:
++            return count
++    pattern = getattr(hf, "hybrid_layer_pattern", None) or getattr(
++        hf, "hybrid_override_pattern", None
++    )
++    if isinstance(pattern, str) and "E" in pattern:
++        return pattern.count("E")
++    if getattr(hf, "moe_layer_freq", 1) != 1:
++        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
++    return hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
++
++
+ def maybe_tier(
+     layer_name: str,
+     moe_config: Any,
+@@ -355,9 +376,7 @@ def maybe_tier(
+         raise ValueError("CUDA expert tiers currently require a single GPU")
+     if expert_map_manager.num_fused_shared_experts:
+         raise ValueError("CUDA expert tiers do not support fused shared expert slots")
+-    num_layers = hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
+-    if getattr(hf, "moe_layer_freq", 1) != 1:
+-        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
++    num_layers = _num_moe_layers(hf)
+     return CudaExpertTiers(
+         moe_config.num_local_experts,
+         int(offload_config.uva.cpu_offload_gb * 2**30) // num_layers,
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py
+index f53b8f00ee3a3c130ed593fd4c53abf2218cb311..007f47d7a150733e90bb74e7d32c725f2672ad03 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_mxfp4_moe.py
+@@ -8,6 +8,7 @@ import torch
+ from packaging.version import Version
+
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
++from vllm.distributed.eplb.expert_weights import ExpertWeight
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -304,7 +305,32 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
+
+     @staticmethod
+     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
+-        return not moe_parallel_config.enable_eplb
++        if not moe_parallel_config.enable_eplb:
++            return True
++        from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
++            tier_offload_config,
++        )
++
++        return moe_parallel_config.ep_size == 1 and tier_offload_config() is not None
++
++    @staticmethod
++    def eplb_expert_weights(layer: torch.nn.Module) -> list[ExpertWeight] | None:
++        tiers = getattr(layer, "expert_tiers", None)
++        if tiers is None:
++            return None
++
++        # Undo only the final permutation in _mma_scales. EPLB must move the
++        # live 128x4 tiles together with the packed weights, without a copy.
++        rows = []
++        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
++            weight = getattr(layer, name).detach()
++            if name.endswith("_scale"):
++                weight = weight.permute(5, 2, 4, 0, 1, 3)
++            if weight.shape[0] != tiers.num_weight_slots or not weight.is_contiguous():
++                raise ValueError(f"Expected contiguous CuTe-DSL expert rows for {name}")
++            rows.append(weight.view(tiers.num_weight_slots, -1))
++        logger.info_once("Using tiered CuTe-DSL MXFP4 weights and scales for EPLB")
++        return tiers.expert_weights(rows)
+
+     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+         return TopKWeightAndReduceNoOP()
