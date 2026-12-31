@@ -1463,7 +1463,7 @@ index 0000000000000000000000000000000000000000..a9e5aea8c0f8c8424961161233256694
 +        is_stock = stage in stock_stages
 +        assert (f"Running the stock {stage} stage. " in log) == is_stock
 diff --git a/tests/models/mistral/test_mistral5.py b/tests/models/mistral/test_mistral5.py
-index 4df95661ed6fd1261c7c173e744ed4d1488fc756..9b9f1519fc2b967dc928a12685c4639f6a9336b9 100644
+index 4df95661ed6fd1261c7c173e744ed4d1488fc756..f203903c59a0924fb25f6bfb2dd090165aa7f681 100644
 --- a/tests/models/mistral/test_mistral5.py
 +++ b/tests/models/mistral/test_mistral5.py
 @@ -11,6 +11,7 @@ from typing import Any
@@ -1490,7 +1490,7 @@ index 4df95661ed6fd1261c7c173e744ed4d1488fc756..9b9f1519fc2b967dc928a12685c4639f
 
  MISTRAL5_FLASH_PATTERN = (
      "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM"
-@@ -726,6 +729,31 @@ def test_mistral5_sparse_mqa_sm100_kernel_selection():
+@@ -726,6 +729,34 @@ def test_mistral5_sparse_mqa_sm100_kernel_selection():
          sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
 
 
@@ -1500,8 +1500,11 @@ index 4df95661ed6fd1261c7c173e744ed4d1488fc756..9b9f1519fc2b967dc928a12685c4639f
 +    config = SimpleNamespace(
 +        additional_config={"decode_backend": "stock"},
 +        parallel_config=SimpleNamespace(
-+            decode_context_parallel_size=1, tensor_parallel_size=1
++            decode_context_parallel_size=1,
++            prefill_context_parallel_size=1,
++            tensor_parallel_size=1,
 +        ),
++        compilation_config=SimpleNamespace(static_forward_context={}),
 +        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
 +    )
 +    spec = AttentionSpec(
