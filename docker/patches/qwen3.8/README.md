@@ -64,6 +64,23 @@ The vLLM order is:
     offload for Inkling 2 Small on SM100-family GPUs, including DGX Station
     GB300. Use `--cpu-offload-params experts` with a positive `--cpu-offload-gb`
     budget. Leave the budget at zero on DGX Spark (SM121).
+21. [#488](https://github.com/eugr/spark-vllm-docker/pull/488) brings
+    [dbotwinick/vllm#3](https://github.com/dbotwinick/vllm/pull/3) to the
+    dynamic expert offload stack. It includes the hybrid MoE layer count from
+    [#2](https://github.com/dbotwinick/vllm/pull/2), releases unused allocator
+    blocks before CUDA VMM mapping and moves live MXFP4 scale tiles with their
+    packed expert weights on a single rank.
+22. [#76062](https://github.com/vllm-project/vllm/pull/76062) registers the
+    Mistral 5 target's routed experts for EPLB and keeps its MTP draft untiered.
+23. [#75384](https://github.com/vllm-project/vllm/pull/75384) prefers b12x
+    over CUTLASS for supported SM12x MXFP8 linear layers.
+24. [#78318](https://github.com/vllm-project/vllm/pull/78318) reduces SM12x
+    FP8 indexer padding on long prefills and budgets for aligned logits.
+25. [#77274](https://github.com/vllm-project/vllm/pull/77274) adds a
+    latency-specialized Blackwell decode path. See the configuration limits below.
+26. [#74505](https://github.com/vllm-project/vllm/pull/74505) extends UVA
+    offload to models such as Amazon Ergo that construct their own
+    `nn.ModuleList`. It requires active UVA and explicit `--cpu-offload-params`.
 
 Disk-offloaded PLE tables from
 [#59958](https://github.com/vllm-project/vllm/pull/59958) are supplied by upstream
@@ -115,7 +132,27 @@ large steps outside CUDA graphs. Budget for those buffers separately.
 The bundle's serving results are for a DGX Station GB300. Its memory settings
 and performance figures do not establish a serving configuration for Spark.
 
+### Mistral 5 Flash on one Station
+
+Use the regular decode path with the single-rank expert tiers above. Patches
+29 and 30 already include the hybrid layer count and target-only EPLB for MTP.
+Do not pass either PR again on the command line.
+
+The draft specialized decode PR is independent of offload. It defaults on only
+for eligible SM100 configurations. SM103 requires an explicit
+`--additional-config '{"decode_backend":"latency_specialized"}'` and a supported
+configuration including Nano TP1 or Flash TP4, three MTP tokens, FP8 DS-MLA
+cache and EPLB disabled. Leave the backend on `auto` for Flash TP1 with offload.
+
 ## Integration and refresh
+
+All 27 regular vLLM patches apply to `26546a74cb5b85f8fc1a685f957d7b15ffe044d5`.
+Patch 33 keeps upstream #77292's sparse attention draft metadata updates and
+DCP slot mapping. It masks padding lengths only when there is one DCP rank.
+Patch 34 uses the current UVA fallback-device API, preserves expert staging,
+and defers registration hooks inside towers and `make_layers` that account for
+their own offload budget. Check the open performance PRs (31–33) at image
+cut time and retire changes that upstream has incorporated.
 
 The regular series applies to vLLM `b773ea223c679893dc2d3df842c0953f88a6d888`
 and FlashInfer `cc8fce04be6d1948d0705fd8fec6a755db8f7688`. Patches 07, 08

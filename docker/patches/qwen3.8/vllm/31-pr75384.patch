@@ -1,0 +1,90 @@
+Subject: [PATCH] [PR #75384] [Perf][Quantization] Prefer b12x over CUTLASS for MXFP8 linears on SM12x
+Upstream-PR: https://github.com/vllm-project/vllm/pull/75384
+Upstream-Commit: 713632c79434c41fb2d48342e52f0d2e1f7a68ac
+Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+
+diff --git a/tests/kernels/quantization/test_mxfp8_kernel_selection.py b/tests/kernels/quantization/test_mxfp8_kernel_selection.py
+index 9f3ccb94d873ef06aeec4479c7a5fff862b0bae5..4b52f18d96f807ed6bbbc8ca722388973287a287 100644
+--- a/tests/kernels/quantization/test_mxfp8_kernel_selection.py
++++ b/tests/kernels/quantization/test_mxfp8_kernel_selection.py
+@@ -16,6 +16,7 @@ from vllm.config.kernel import KernelConfig
+ from vllm.model_executor.kernels.linear import (
+     AiterFlyDSLMxfp8LinearKernel,
+     AiterTritonMxfp8LinearKernel,
++    B12xMxfp8LinearKernel,
+     EmulationMxfp8LinearKernel,
+     FlashInferCutedslMxfp8LinearKernel,
+     FlashInferCutlassMxfp8LinearKernel,
+@@ -61,13 +62,14 @@ _SELECTION_CASES = [
+     (100, (130, 256), FlashInferCutedslMxfp8LinearKernel),
+     (103, (128, 128), FlashInferCutedslMxfp8LinearKernel),
+     (103, (130, 256), FlashInferCutedslMxfp8LinearKernel),
+-    (120, (128, 128), FlashInferCutlassMxfp8LinearKernel),
+-    (120, (130, 256), MarlinMxfp8LinearKernel),
+-    (121, (128, 128), FlashInferCutlassMxfp8LinearKernel),
+-    (121, (130, 256), MarlinMxfp8LinearKernel),
++    *[
++        (capability, shape, B12xMxfp8LinearKernel)
++        for capability in (120, 121)
++        for shape in [(128, 128), (130, 256), *_MARLIN_ONLY_SHAPES]
++    ],
+     *[
+         (capability, shape, MarlinMxfp8LinearKernel)
+-        for capability in (100, 103, 120, 121)
++        for capability in (100, 103)
+         for shape in _MARLIN_ONLY_SHAPES
+     ],
+ ]
+@@ -101,7 +103,7 @@ def test_marlin_mxfp8_rejects_unsupported_shape(weight_shape):
+ def _patch_cuda_platform(capability: int):
+     """Patch the platform so kernel selection runs as on a CUDA GPU with the
+     given compute capability. The FlashInfer and Marlin kernels report as
+-    supported, CuTe-DSL only on SM100/103."""
++    supported, CuTe-DSL only on SM100/103 and b12x only on SM12x."""
+     with (
+         patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+         patch(
+@@ -126,6 +128,11 @@ def _patch_cuda_platform(capability: int):
+         patch.object(
+             MarlinMxfp8LinearKernel, "is_supported", return_value=(True, None)
+         ),
++        patch.object(
++            B12xMxfp8LinearKernel,
++            "is_supported",
++            return_value=(capability in (120, 121), None),
++        ),
+     ):
+         platform._enum = PlatformEnum.CUDA
+         yield
+diff --git a/tests/model_executor/kernels/test_b12x_linear.py b/tests/model_executor/kernels/test_b12x_linear.py
+index 3e9846c24f9b15b9a3e95dff047d9e74dd9ea97b..4bad5b3954488804fe934a6309aa9167a5cd5beb 100644
+--- a/tests/model_executor/kernels/test_b12x_linear.py
++++ b/tests/model_executor/kernels/test_b12x_linear.py
+@@ -67,8 +67,8 @@ from vllm.platforms.interface import DeviceCapability
+         (
+             B12xMxfp8LinearKernel,
+             _POSSIBLE_MXFP8_KERNELS[PlatformEnum.CUDA],
+-            "MarlinMxfp8LinearKernel",
+-            "EmulationMxfp8LinearKernel",
++            "FlashInferCutedslMxfp8LinearKernel",
++            "FlashInferCutlassMxfp8LinearKernel",
+             init_mxfp8_linear_kernel,
+             {"weight_shape": (2048, 2048)},
+         ),
+diff --git a/vllm/model_executor/kernels/linear/__init__.py b/vllm/model_executor/kernels/linear/__init__.py
+index 3cb90b846955254c52e48cd9b62a64564ad898ed..b6f1e7fa9c7b90b8900d6648c6e4bed48d482910 100644
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -507,9 +507,11 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
+ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
+     PlatformEnum.CUDA: [
+         FlashInferCutedslMxfp8LinearKernel,
++        # SM12x only. Ahead of CUTLASS, which is several times slower there
++        # at small M (decode).
++        B12xMxfp8LinearKernel,
+         FlashInferCutlassMxfp8LinearKernel,
+         MarlinMxfp8LinearKernel,
+-        B12xMxfp8LinearKernel,
+         EmulationMxfp8LinearKernel,
+         HummingMxfp8LinearKernel,
+         FlashInferTrtllmMxfp8LinearKernel,

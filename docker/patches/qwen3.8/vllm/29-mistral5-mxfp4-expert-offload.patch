@@ -1,4 +1,6 @@
 Subject: [PATCH] Enable tiered CuTe-DSL MXFP4 experts for Mistral 5
+Upstream-PR: https://github.com/dbotwinick/vllm/pull/3
+Upstream-Commit: dd94f789ae5aa0873efb860d0ce85a3451890be5
 Refresh-Base: a072c124bf6ad490609466d358139f2653c2b32b
 SPDX-License-Identifier: Apache-2.0
 
@@ -10,7 +12,7 @@ For Mistral 5 on the tested vLLM revision, also apply vLLM PR #76062
 to enable EPLB for the target while keeping the MTP draft untiered.
 
 Hybrid layer counting follows https://github.com/dbotwinick/vllm/pull/2.
-Use --apply-preset-vllm-prs --apply-vllm-pr 76062 on the pinned base.
+The regular series includes #76062 in the following patch.
 
 diff --git a/tests/model_executor/offloader/test_expert_slot_tiers.py b/tests/model_executor/offloader/test_expert_slot_tiers.py
 index 012d11e7ba9a5b95085623036023cf0c748af6cf..5273f80329c84ec6d83361151ad70d8c2f42ef4b 100644

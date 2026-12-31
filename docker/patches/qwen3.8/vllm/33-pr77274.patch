@@ -1,0 +1,4297 @@
+Subject: [PATCH] [PR #77274] [Perf][Mistral5] Latency-specialized decode for NemoChonk on Blackwell, on by default
+Upstream-PR: https://github.com/vllm-project/vllm/pull/77274
+Upstream-Commit: 2227bd4a796a19c88c20128b4e0f3610a42051b3
+Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+
+diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
+index 7c18e566503dedcb0648db20bc9759662c2e9e02..00f52ba4d198972a5511340779aa558afd494c1f 100644
+--- a/.buildkite/test_areas/models_basic.yaml
++++ b/.buildkite/test_areas/models_basic.yaml
+@@ -1014,6 +1014,21 @@ steps:
+     tests/models/deepseek_v41/nvidia/test_sm90_flashmla.py
+     tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
+
++- label: ":nvidia: (4xB200) Mistral 5 Specialized Decode"
++  key: mistral5-nvidia-specialized-decode-4xb200
++  # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
++  optional: true
++  timeout_in_minutes: 30
++  device: b200-k8s
++  num_devices: 4
++  source_file_dependencies:
++  - vllm/models/mistral/mistral5/nvidia/
++  - tests/models/mistral/mistral5/nvidia/
++  working_dir: "/vllm-workspace/"
++  commands:
++  # The single-GPU tests run in mistral-large-4-unit-tests-b200.
++  - pytest -v -s tests/models/mistral/mistral5 -m distributed
++
+ - label: ":nvidia: (B200) Mistral Large 4"
+   key: mistral-large-4-unit-tests-b200
+   automatic_shard: true
+@@ -1046,4 +1061,6 @@ steps:
+       - tests/models/mistral/
+       - vllm/platforms/rocm.py
+       commands:
+-      - pytest -v -s tests/models/mistral
++      - >-
++        pytest -v -s tests/models/mistral
++        --ignore=tests/models/mistral/mistral5/nvidia
+diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
+index e3b2dd4505a829c9bdae4d5baf144da21f8d4aca..826101146edea57618c1355c1761f0832dd6526f 100644
+--- a/docs/models/supported_models.md
++++ b/docs/models/supported_models.md
+@@ -921,6 +921,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
+     layers. It cannot be combined with LoRA or
+     `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
+
++!!! note
++    On SM100 GPUs (B200, GB200), `Mistral5ForConditionalGeneration` runs a specialized
++    decode by default: Nano on one GPU and Flash with `--tensor-parallel-size 4`, both
++    with `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`. It
++    shortens the decode steps of up to 16 requests. Other setups, `vllm bench forward`
++    included, run the stock decode, and the log names what is missing.
++    `--additional-config '{"decode_backend":"stock"}'` turns it off. With
++    `"latency_specialized"` or a `"policy"`, an unsupported setup fails at startup.
++
+ !!! note
+     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
+     the same vLLM implementation.
+diff --git a/docs/training/weight_updates/direct_reload.md b/docs/training/weight_updates/direct_reload.md
+index 13c52e65112f4b332bcb352d1d215bc1db52a10a..045f084bb8057f41630f698593c0cbea162979ca 100644
+--- a/docs/training/weight_updates/direct_reload.md
++++ b/docs/training/weight_updates/direct_reload.md
+@@ -135,6 +135,7 @@ Some layers refuse weight updates themselves.
+ | Qwen3.5 specialized decode | XPU | Error at startup with `--weight-transfer-config` |
+ | MiniMax-M3 `--kernel-config.monokernel` (mono and specialized decode) | AMD | Error at startup with `--weight-transfer-config`. The DSpark drafter kernels alone are not checked and start |
+ | DeepSeek-V4.1 specialized decode (`decode_backend=latency_specialized`) | NVIDIA | Error at startup with `--weight-transfer-config` |
++| Mistral 5 specialized decode | NVIDIA | `reload_weights` works. Off with `--weight-transfer-config` or `--enable-sleep-mode`; an error at startup when requested |
+ | Muse Spark and its DSpark draft, specialized decode | NVIDIA | Starts; every reload raises in post-load processing |
+ | FlashInfer MoE-EP backends (`flashinfer_moe_ep_cutedsl`, `flashinfer_moe_ep_mega_deep_gemm`) | NVIDIA | Unsupported with `--weight-transfer-config` (an error at startup when requested); on SM107 a reload also raises |
+ | b12x NVFP4 MoE with CSF-compressed scales | NVIDIA | Reload raises |
+diff --git a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_attention_front.py b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_attention_front.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..90ce3a901ada35151a48f2e526792b70987706c0
+--- /dev/null
++++ b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_attention_front.py
+@@ -0,0 +1,381 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The fused projections of a sparse MQA layer against float64 products and the stock
++kernels that quantize them and write the caches."""
++
++from typing import NamedTuple
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from tests.models.mistral.mistral5.nvidia.specialized_decode import (
++    test_mistral5_specialized_decode as executors,
++)
++from tests.utils import multi_gpu_marks
++from vllm.benchmarks.forward.capture import ForwardBench
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.forward_context import get_forward_context
++from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++    mxfp8_e4m3_quantize,
++    swizzle_mxfp8_scale,
++)
++from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
++from vllm.models.mistral.mistral5.nvidia.indexer import (
++    _fused_indexer_k_norm_cache_kernel,
++    _mistral5_indexer_q_quant_scale,
++)
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa import MistralSparseMQAAttention
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import write_fp8_rows
++from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
++    attention_front as front,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.attention import (
++    FusedAttention,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import Read, Step
++from vllm.utils.network_utils import get_open_port
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
++    reason="needs an SM100 GPU",
++)
++PADDED, WEIGHT_SCALE = 32, 512**-0.5
++BLOCKS, PAGE, TOP_K = 4, 64, 2048
++SENTINEL = 0xAB
++KV_FLOOR = 1e-4  # above the scales of "tiny" inputs
++
++
++class Outputs(NamedTuple):
++    q: torch.Tensor
++    kv: torch.Tensor
++    index_q: torch.Tensor
++    index_weights: torch.Tensor
++    index_k: torch.Tensor
++    topk: torch.Tensor
++
++
++class Layer:
++    """`mx`: MXFP8 weights at Nano's shape, else BF16 at that of a Flash TP4 rank."""
++
++    def __init__(self, mx: bool):
++        self.k, self.q_heads, self.index_heads = (3072, 16, 4) if mx else (5632, 8, 8)
++        self.mx, self.q_size = mx, self.q_heads * 256
++        K = self.k
++        g = torch.Generator("cuda").manual_seed(0)
++        randn = lambda *s: torch.randn(*s, device="cuda", generator=g)
++
++        def weight(rows):
++            blocks = torch.exp(randn(rows, K // 32, 1)).expand(-1, -1, 32)
++            w = (0.02 * randn(rows, K) * blocks.reshape(rows, K)).bfloat16()
++            if not mx:
++                return w.double(), front.Weight(w)
++            fp8, scale = mxfp8_e4m3_quantize(w)
++            scale = scale.view(rows, -1).contiguous()
++            stock_scale = swizzle_mxfp8_scale(scale, rows, K)
++            return dequantize(fp8, scale), front.Weight(fp8.contiguous(), stock_scale)
++
++        norm = lambda n: (
++            (1 + 0.1 * randn(n)).bfloat16(),
++            (0.05 * randn(n)).bfloat16(),
++            1e-6,
++        )
++        self.qkv, qkv = weight(self.q_size + 512)
++        self.wq, wq = weight(self.index_heads * 128)
++        self.wk = (0.02 * randn(128 + self.index_heads, K)).bfloat16()
++        self.q_norm, self.k_norm = norm(K), norm(128)
++        self.front = front.AttentionFront(
++            qkv, wq, self.wk, self.q_norm, self.k_norm, padded_heads=PADDED,
++            weight_scale=WEIGHT_SCALE, q_floor=1e-10, k_floor=1e-10, kv_floor=KV_FLOOR,
++        )  # fmt: skip
++        self.front.prepare()
++        self.randn = randn
++
++    def outputs(self) -> Outputs:
++        full = lambda *s: torch.full(s, SENTINEL, dtype=torch.uint8, device="cuda")
++        rows = front.MAX_ROWS
++        return Outputs(
++            torch.zeros(rows, self.q_heads, 256, dtype=torch.bfloat16, device="cuda"),
++            full(BLOCKS, PAGE, 528),
++            torch.zeros(rows, PADDED, 128, dtype=torch.float8_e4m3fn, device="cuda"),
++            torch.zeros(rows, PADDED, dtype=torch.bfloat16, device="cuda"),
++            full(BLOCKS, PAGE, 132),
++            torch.full((rows, TOP_K), 7, dtype=torch.int32, device="cuda"),
++        )
++
++    def run(self, x, slots, index_slots, out: Outputs) -> None:
++        r = x.shape[0]
++        self.front(
++            x, slots, out.q[:r], out.kv, index_slots, out.index_q[:r],
++            out.index_weights[:r], out.index_k, out.topk[:r],
++        )  # fmt: skip
++
++    def inputs(self, rows: int, kind: str):
++        x = self.randn(rows, self.k) * torch.exp(0.5 * self.randn(self.k))
++        if kind == "outliers":
++            x = torch.where(self.randn(rows, self.k) > 3, x * 1000, x)
++        elif kind == "zeros":
++            x[::2] = 0
++        elif kind == "tiny":
++            x = x * 1e-20
++        slots = torch.randperm(BLOCKS * PAGE, device="cuda")[: 2 * rows]
++        slots, index_slots = slots.chunk(2)
++        if rows > 2:  # padding rows write no cache
++            slots, index_slots = slots.clone(), index_slots.clone()
++            slots[1] = index_slots[1] = -1
++        return x.bfloat16(), slots, index_slots
++
++    def linear_input(self, x):
++        return dequantize(*mxfp8_e4m3_quantize(x)) if self.mx else x.double()
++
++
++def dequantize(fp8, scale):
++    scale = torch.exp2(scale.view(*fp8.shape[:-1], -1).double() - 127)
++    return fp8.double() * scale.repeat_interleave(32, -1)
++
++
++@pytest.fixture(scope="module", params=[True, False], ids=["mxfp8", "bf16"])
++def layer(request):
++    return Layer(request.param)
++
++
++def assert_product(got, x, w):
++    """BF16 `got` is `x @ w.T` rounded, up to FP32 summation error."""
++    exact, magnitude = x @ w.T, x.abs() @ w.abs().T
++    rounding = exact.abs() * 2.0**-8
++    summation = magnitude * (x.shape[1] * 2.0**-24)
++    assert ((got.double() - exact).abs() <= rounding + summation + 1e-38).all()
++
++
++def assert_fp8(got, ref, scale, slack=0.0):
++    """Values that differ are one FP8 step apart (plus `slack` of the row's RMS)."""
++    step = torch.maximum(ref.abs() / 8, scale * 2.0**-9)
++    slack = slack * ref.square().mean(-1, keepdim=True).sqrt()
++    assert ((got - ref).abs() <= step + slack).all()
++
++
++def cache_rows(cache, slots):
++    return cache[slots // PAGE, slots % PAGE]
++
++
++def kv_values(rows):
++    fp8 = rows[:, :512].contiguous().view(torch.float8_e4m3fn).double()
++    scale = rows[:, 512:].contiguous().view(torch.float32).double()
++    return fp8.view(-1, 4, 128), scale.unsqueeze(-1)
++
++
++def index_k_values(cache, slots):
++    flat = cache.view(BLOCKS, -1)
++    keys = flat[:, : PAGE * 128].reshape(-1, 128)[slots]
++    scales = flat[:, PAGE * 128 :].reshape(-1, 4)[slots]
++    assert (scales == scales[:, :1]).all()
++    return (
++        keys.view(torch.float8_e4m3fn).double(),
++        torch.exp2(scales[:, :1].double() - 127),
++    )
++
++
++@pytest.mark.parametrize("kind", ["normal", "outliers", "zeros", "tiny"])
++@pytest.mark.parametrize("rows", [1, 2, 3, 4, 7, 8, 16, 25, 32])
++def test_front_matches_reference(layer, rows, kind):
++    x, slots, index_slots = layer.inputs(rows, kind)
++    out = layer.outputs()
++    heads = layer.index_heads
++    layer.run(x, slots, index_slots, out)
++
++    xq = layer.linear_input(x)
++    assert_product(out.q[:rows].flatten(1), xq, layer.qkv[: layer.q_size])
++
++    written = slots >= 0
++    ref = layer.outputs()
++    kv = (xq @ layer.qkv[layer.q_size :].T).bfloat16()
++    write_fp8_rows(kv[:, :256], kv[:, 256:], ref.kv, slots, scale_floor=KV_FLOOR)
++    (got, scale), (want, want_scale) = (
++        kv_values(cache_rows(c, slots[written])) for c in (out.kv, ref.kv)
++    )
++    assert_fp8(got * scale, want * want_scale, torch.maximum(scale, want_scale))
++    assert ((scale / want_scale).log2().abs() <= 1).all()
++
++    # The stock LayerNorm rounds differently, which can flip an FP8 input value.
++    normed = layer.linear_input(F.layer_norm(x, (layer.k,), *layer.q_norm))
++    index_q = (normed @ layer.wq.T).bfloat16().view(rows, heads, 128)
++    kw = (x.double() @ layer.wk.double().T).bfloat16()
++    want, weights = _mistral5_indexer_q_quant_scale(
++        index_q, kw[:, 128:].contiguous(), PADDED, WEIGHT_SCALE, 1e-10
++    )
++    # The query's scale is folded into the head weight: compare their product.
++    values = lambda q, w: q.double() * w.double().unsqueeze(-1)
++    got = values(out.index_q[:rows], out.index_weights[:rows])
++    want = values(want, weights)
++    assert (got[:, heads:] == 0).all()
++    got, want = got[:, :heads], want[:, :heads]
++    amax = want.abs().amax(-1, keepdim=True)
++    summation = (
++        x.double().abs() @ layer.wk[128:].double().abs().T * (layer.k * 2.0**-24)
++    )
++    summation = summation * index_q.double().abs().amax(-1) * WEIGHT_SCALE
++    bound = want.abs() / 8 + amax * (0.02 + 2.0**-6) + 2 * summation.unsqueeze(-1)
++    assert ((got - want).abs() <= bound + 1e-38).all()
++
++    _fused_indexer_k_norm_cache_kernel[(rows,)](
++        kw, kw.stride(0), *layer.k_norm, index_slots, rows,
++        ref.index_k.view(torch.float8_e4m3fn), ref.index_k.view(torch.int32),
++        PAGE, ref.index_k.stride(0), 1e-10, INDEX_K_DIM=128, INDEX_K_BLOCK_SIZE=128,
++        INDEXER_CACHE_MX_SCALE=True, FP8_MAX=448.0, USE_FNUZ=False, num_warps=1,
++    )  # fmt: skip
++    (got, scale), (want, want_scale) = (
++        index_k_values(c, index_slots[written]) for c in (out.index_k, ref.index_k)
++    )
++    assert_fp8(
++        got * scale, want * want_scale, torch.maximum(scale, want_scale), slack=0.02
++    )
++
++    assert (out.topk[:rows] == -1).all() and (out.topk[rows:] == 7).all()
++    # Nothing else is written.
++    others = torch.ones(BLOCKS * PAGE, dtype=torch.bool, device="cuda")
++    others[slots[written]] = False
++    assert (out.kv.view(-1, 528)[others] == SENTINEL).all()
++    others[:] = True
++    others[index_slots[written]] = False
++    flat = out.index_k.view(BLOCKS, -1)
++    assert (flat[:, : PAGE * 128].reshape(-1, 128)[others] == SENTINEL).all()
++    assert (flat[:, PAGE * 128 :].reshape(-1, 4)[others] == SENTINEL).all()
++
++
++def test_nan_padding_row_stays_in_its_row(layer):
++    """Padding rows of a served batch hold NaN after the first GDP layer."""
++    for rows in (3, 8, front.MAX_ROWS):
++        x, slots, index_slots = layer.inputs(rows, "normal")
++        clean, padded = layer.outputs(), layer.outputs()
++        layer.run(x, slots, index_slots, clean)
++        x[1] = torch.nan
++        layer.run(x, slots, index_slots, padded)
++        for out in (clean, padded):
++            out.q[1], out.index_q[1], out.index_weights[1] = 0, 0, 0
++        for a, b in zip(clean, padded):
++            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
++
++
++def test_graph_replay_is_bitwise_eager(layer):
++    """Back-to-back launches with PDL, each reading what the previous one wrote."""
++    for rows in (1, 4, 16, front.MAX_ROWS):
++        x, slots, index_slots = layer.inputs(rows, "normal")
++        source, eager, graphed = x.clone(), layer.outputs(), layer.outputs()
++
++        def chain(out, x=x, slots=slots, index_slots=index_slots, rows=rows):
++            y = x
++            for _ in range(8):
++                layer.run(y, slots, index_slots, out)
++                y = out.q[:rows].flatten(1).repeat(1, 3)[:, : layer.k].clone()
++
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            chain(graphed)
++        for _ in range(50):
++            x.copy_(source * layer.randn(1).bfloat16())
++            chain(eager)
++            graph.replay()
++            for a, b in zip(eager, graphed):
++                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
++
++
++def _randomize(module: torch.nn.Module, g: torch.Generator) -> None:
++    """Dummy loading gives parameters of one shape the same values."""
++    for name, p in module.named_parameters():
++        if name.endswith("scale"):
++            p.view(torch.uint8).random_(120, 124, generator=g)
++        else:
++            p.copy_(torch.randn(p.shape, device=p.device, generator=g))
++
++
++class _StageBench(ForwardBench):
++    """In a stock step, every sparse MQA layer also runs as the fused stage, with the
++    last request as NaN padding if there are others."""
++
++    def _capture_and_time(self) -> torch.Tensor:
++        stages = self.runner.model.specialized_decode.stages
++        stock = MistralSparseMQAAttention.forward
++        g = torch.Generator("cuda").manual_seed(0)
++        # A reload writes views of the weights, outside inference mode.
++        assert not any(p.is_inference() for p in self.runner.model.parameters())
++        stages.prepare({"gdp": (), "attention": range(1, front.MAX_ROWS + 1)})
++        for attn in stages._modules["attention"]:  # new weights, as by a reload
++            _randomize(attn, g)
++            finalize_model_weights(attn)
++        checked, scored = [], []
++
++        def compare(attn, hidden_states, normed_hidden_states=None):
++            x = hidden_states if normed_hidden_states is None else normed_hidden_states
++            stage = stages.select("attention", len(x))
++            if not isinstance(stage, FusedAttention):
++                return stock(attn, hidden_states, normed_hidden_states)
++            metadata = get_forward_context().attn_metadata
++            layer, index = attn.attn, attn.indexer.k_cache
++            kv, index_k = layer.kv_cache, index.kv_cache
++            slots = metadata[layer.layer_name].slot_mapping
++            index_slots = metadata[index.prefix].slot_mapping
++            assert not torch.equal(slots, index_slots)
++            blocks = torch.unique(slots[slots >= 0] // kv.shape[2])
++            index_blocks = torch.unique(
++                index_slots[index_slots >= 0] // index_k.shape[1]
++            )
++            saved = slots.clone(), index_slots.clone()
++            live = max(len(x) - 4, min(len(x), 4))
++            padded = x.clone()
++            padded[live:] = torch.nan
++            slots[live:], index_slots[live:] = -1, -1
++
++            def run(forward):
++                kv[blocks], index_k[index_blocks] = 0, 0
++                output, (q, weights) = forward(), scored.pop()
++                query = q[:live].double() * weights[:live, :, None].double()
++                return output, query, kv[blocks], index_k[index_blocks]
++
++            step, read = Step(len(x), metadata), Read(padded, padded)
++            hook = attn.indexer.indexer_op.register_forward_pre_hook(
++                lambda op, args: scored.append((args[1].clone(), args[3].clone()))
++            )
++            got, query, *caches = run(lambda: stage(step, attn, read))
++            want, stock_query, *stock_caches = run(lambda: stock(attn, padded, padded))
++            hook.remove()
++            if attn.o_proj.reduce_results:
++                got = tensor_model_parallel_all_reduce(got)
++            for a, b in (
++                (got[:live].double(), want[:live].double()),
++                (query, stock_query),
++            ):
++                assert (a - b).norm() < 0.02 * b.norm()
++            for a, b in zip(caches, stock_caches, strict=True):
++                assert (a != b).sum() < 0.25 * (b != 0).sum()
++            checked.append(len(x))
++            slots.copy_(saved[0]), index_slots.copy_(saved[1])
++            return stock(attn, hidden_states, normed_hidden_states)
++
++        MistralSparseMQAAttention.forward = compare
++        try:
++            output = self._run_model()
++        finally:
++            MistralSparseMQAAttention.forward = stock
++        assert len(checked) > 1
++        self.result["equal"] = []
++        return output
++
++
++@pytest.mark.parametrize(
++    ("model", "tp_size"),
++    [("nano", 1), pytest.param("flash", 4, marks=multi_gpu_marks(num_gpus=4))],
++)
++def test_stage_matches_stock_layer(tmp_path, model: str, tp_size: int):
++    """The output and both caches, whose slot mappings differ."""
++    torch.multiprocessing.spawn(
++        executors.run_bench,
++        args=(
++            tp_size,
++            get_open_port(),
++            executors.config_checkpoint(tmp_path, model),
++            _StageBench,
++            {"gdp": "4-64:fused", "attention": "1-64:fused"},
++            1024,  # below the top-k, where ties in the zeroed index cache don't matter
++        ),
++        nprocs=tp_size,
++    )
+diff --git a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba7fa861265360f44f9771834f0e4dec7827f9b5
+--- /dev/null
++++ b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py
+@@ -0,0 +1,312 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The fused Gated DeltaProduct mixer against the stock one over several verify steps:
++corrupt conv or recurrent state only degrades accuracy later, so every step compares
++the whole state pools, slots that no request owns included."""
++
++from types import MappingProxyType
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torch.testing import assert_close
++from transformers import LlamaConfig
++
++from tests.config_utils import create_test_vllm_config
++from vllm.config import CompilationConfig, SpeculativeConfig, set_current_vllm_config
++from vllm.forward_context import set_forward_context
++from vllm.models.mistral.mistral5.nvidia import gdp
++from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import gdn_decode_prep
++from vllm.models.mistral.mistral5.nvidia.specialized_decode import DecodeConfig
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.gdp import FusedGdp
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.gdp_recurrence import (
++    HOUSEHOLDER,
++    KEY,
++    TOKENS,
++    VALUE,
++    gdp_recurrence,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.policy import Policy
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import Read, Step
++from vllm.platforms import current_platform
++from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++
++pytestmark = pytest.mark.skipif(
++    not current_platform.is_cuda()
++    or not any(current_platform.is_device_capability(cap) for cap in (100, 103)),
++    reason="needs SM10x",
++)
++
++ROWS = (4, 8, 16, 32, 64)
++STEPS = 5
++# One rank's (heads, hidden size, decay lower bound).
++GEOMETRY = MappingProxyType({"nano": (24, 3072, None), "flash": (10, 5632, -20.0)})
++
++
++def build_mixers(geometry: str, count: int = 1):
++    heads, hidden, lower_bound = GEOMETRY[geometry]
++    config = create_test_vllm_config(
++        LlamaConfig(
++            hidden_size=hidden,
++            num_hidden_layers=1,
++            linear_num_key_heads=heads,
++            linear_num_value_heads=heads,
++            linear_key_head_dim=KEY,
++            linear_value_head_dim=VALUE,
++            linear_conv_kernel_dim=4,
++            linear_num_householder=HOUSEHOLDER,
++            linear_decay_lower_bound=lower_bound,
++            rms_norm_eps=1e-5,
++        ),
++        model_config_kwargs={"dtype": "bfloat16"},
++        compilation_config=CompilationConfig(custom_ops=["all"]),
++    )
++    config.speculative_config = SpeculativeConfig(
++        method="ngram",
++        num_speculative_tokens=TOKENS - 1,
++        target_model_config=config.model_config,
++        target_parallel_config=config.parallel_config,
++    )
++    torch.manual_seed(0)
++    dtype = torch.get_default_dtype()
++    torch.set_default_dtype(torch.bfloat16)
++    try:
++        with set_current_vllm_config(config), torch.device("cuda"):
++            mixers = [
++                gdp.MistralGDPAttention(
++                    vllm_config=config,
++                    prefix=f"layers.{i}.mixer",
++                    reduce_results=False,
++                )
++                for i in range(count)
++            ]
++    finally:
++        torch.set_default_dtype(dtype)
++    for mixer in mixers:
++        for name, param in mixer.named_parameters():
++            if name in ("A_log", "dt_bias"):
++                param.data.normal_()
++            elif name == "o_norm.weight":
++                param.data.uniform_(0.5, 1.5)
++            elif name == "conv1d.weight":
++                param.data.normal_(std=0.5)
++            else:
++                param.data.normal_(std=param.shape[1] ** -0.5)
++    return mixers, config
++
++
++def state_pools(heads: int, slots: int):
++    """The mixer's KV cache in the default layout, [slots, inputs, dim]."""
++    conv = torch.randn(slots, TOKENS + 2, 704 * heads, device="cuda").bfloat16()
++    state = torch.randn(slots, heads, VALUE, KEY, device="cuda") * 0.1
++    return conv, state
++
++
++def windows(requests: int, step: int, slots: torch.Tensor):
++    """The step's slots and accepted counts: every request accepts another count, one
++    window ends early (its last snapshots have no slot) and one is graph padding."""
++    slots = slots.clone()
++    accepted = (torch.arange(requests, device="cuda") + step) % TOKENS + 1
++    if step == 2:
++        slots[0, 2:] = 0
++    if step in (2, 3):
++        accepted[0] = 2
++    if requests > 1 and step % 2:
++        slots[-1], accepted[-1] = 0, 1
++    return slots, accepted.int()
++
++
++def assert_equal(actual: torch.Tensor, expected: torch.Tensor):
++    assert_close(actual, expected, atol=0, rtol=0)
++
++
++def capture(run) -> torch.cuda.CUDAGraph:
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        run()
++    return graph
++
++
++@pytest.fixture(autouse=True)
++def _context(dist_init, workspace_init):
++    with torch.inference_mode():
++        yield
++
++
++@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
++@pytest.mark.parametrize("rows", ROWS)
++@pytest.mark.parametrize("geometry", GEOMETRY)
++def test_recurrence_is_bitwise_the_stock_kernels(geometry: str, rows: int, graph: bool):
++    """Given the same projections and no lower bound, which Cake lacks:
++    `gdn_decode_prep`, Cake and `RMSNormGated`."""
++    (mixer,), _ = build_mixers(geometry)
++    heads, hidden = mixer.local_v_heads, mixer.hidden_size
++    requests = rows // TOKENS
++    conv_expected, state_expected = state_pools(heads, 2 * rows + 1)
++    conv_expected = conv_expected.transpose(1, 2)
++    conv, state = conv_expected.clone(), state_expected.clone()
++    pool = torch.randperm(2 * rows, device="cuda")[:rows].view(requests, TOKENS).int()
++    offsets = torch.arange(requests + 1, device="cuda", dtype=torch.int32) * TOKENS
++
++    x = torch.empty(rows, 768 * heads, device="cuda", dtype=torch.bfloat16)
++    logits = torch.empty(rows, 4 * heads, device="cuda", dtype=torch.bfloat16)
++    slots = torch.zeros(requests, TOKENS, device="cuda", dtype=torch.int32)
++    accepted = torch.ones(requests, device="cuda", dtype=torch.int32)
++    out = torch.empty(rows, VALUE * heads, device="cuda", dtype=torch.bfloat16)
++
++    def run():
++        gdp_recurrence(
++            x, logits, mixer.conv1d.weight, mixer.o_norm.weight, mixer.A_log,
++            mixer.dt_bias, None, mixer.o_norm.eps, conv, state, slots, accepted, out,
++        )  # fmt: skip
++
++    if graph:
++        replay = capture(run).replay
++    for step, scale in zip(range(STEPS), (1.0, 3.0, 0.1, 30.0, 1.0), strict=True):
++        step_slots, step_accepted = windows(requests, step, pool + 1)
++        slots.copy_(step_slots)
++        accepted.copy_(step_accepted)
++        x.normal_(std=scale)
++        hidden_states = torch.randn(rows, hidden, device="cuda").bfloat16()
++        mixed, gate = x.clone().split([704 * heads, VALUE * heads], -1)
++        decay, beta = gdn_decode_prep(
++            mixed, conv_expected, mixer.conv1d.weight, slots[:, 0], hidden_states,
++            mixer.w_decay_beta.weight, heads, HOUSEHOLDER, 0,
++            query_start_loc=offsets, num_accepted_tokens=accepted,
++        )  # fmt: skip
++        logits.copy_(torch.cat([decay, beta.reshape(rows, -1)], 1))
++        expected = torch.zeros(rows, heads, VALUE, device="cuda", dtype=x.dtype)
++        gdp.gated_delta_net_decode_fp32_state(
++            *mixer._split_qkv(mixed), decay, beta, mixer.A_log, mixer.dt_bias, None,
++            state_expected, slots, accepted, expected,
++        )  # fmt: skip
++        expected[(slots[:, 0] == 0).repeat_interleave(TOKENS)] = 0
++        out.fill_(float("nan"))
++        replay() if graph else run()
++        assert_equal(conv, conv_expected)
++        assert_equal(state, state_expected)
++        # Row by row: the stock kernel's reduction order depends on its row count.
++        expected = expected.flatten(1)
++        normed = [
++            mixer.o_norm(expected[r : r + 1], gate[r : r + 1]) for r in range(rows)
++        ]
++        assert_equal(out, torch.cat(normed))
++
++
++@pytest.mark.parametrize("lower_bound", [None, -20.0])
++def test_recurrence_clamps_the_log_decay(lower_bound: float | None):
++    """States so large that a decay of e^-20 leaves something, against float64."""
++    (mixer,), _ = build_mixers("flash")
++    heads = mixer.local_v_heads
++    conv, state = state_pools(heads, TOKENS + 1)
++    conv = conv.transpose(1, 2)
++    state *= 1e10
++    mixer.A_log.data.copy_(torch.linspace(-2, 6, heads))
++    x = torch.randn(TOKENS, 768 * heads, device="cuda").bfloat16()
++    logits = torch.randn(TOKENS, 4 * heads, device="cuda").bfloat16()
++    slots = torch.arange(1, TOKENS + 1, device="cuda", dtype=torch.int32)[None]
++    accepted = torch.tensor([3], device="cuda", dtype=torch.int32)
++
++    taps = torch.cat([conv[1, :, 2:5], x[:, : 704 * heads].t()], 1)
++    mixed = (taps.unfold(1, 4, 1) * mixer.conv1d.weight[:, None]).float().sum(-1)
++    q, k, v = mixer._split_qkv(F.silu(mixed).t().bfloat16().double())
++    q, k = F.normalize(q, dim=-1) * KEY**-0.5, F.normalize(k, dim=-1)
++    log_decay = -mixer.A_log.double().exp() * F.softplus(
++        logits[:, :heads].double() + mixer.dt_bias
++    )
++    if lower_bound is not None:
++        log_decay = log_decay.clamp_min(lower_bound)
++    beta = logits[:, heads:].double().sigmoid().view(TOKENS, heads, HOUSEHOLDER)
++    gate = x[:, 704 * heads :].double().view(TOKENS, heads, VALUE)
++    expected, outputs, current = [], [], state[3].double()
++    for t in range(TOKENS):
++        current = current * log_decay[t].exp()[:, None, None]
++        for j in range(HOUSEHOLDER):
++            error = v[t, :, j] - (current @ k[t, :, j, :, None]).squeeze(-1)
++            current = current + (
++                beta[t, :, j, None, None] * error[:, :, None] * k[t, :, j, None]
++            )
++        expected.append(current)
++        read = (current @ q[t, :, :, None]).squeeze(-1) * F.silu(gate[t])
++        mean_square = read.square().mean(-1, keepdim=True)
++        outputs.append(read / (mean_square + mixer.o_norm.eps).sqrt())
++
++    out = gdp_recurrence(
++        x, logits, mixer.conv1d.weight, mixer.o_norm.weight, mixer.A_log,
++        mixer.dt_bias, lower_bound, mixer.o_norm.eps, conv, state, slots, accepted,
++        x.new_empty(TOKENS, VALUE * heads),
++    )  # fmt: skip
++    for t in range(TOKENS):
++        scale = expected[t].abs().amax(2, keepdim=True)
++        error = (state[t + 1].double() - expected[t]).abs() / scale
++        assert error.max() < 1e-5, t
++    expected_out = torch.stack(outputs).flatten(1) * mixer.o_norm.weight
++    # The readout and the output are each rounded to BF16.
++    assert_close(out.double(), expected_out, atol=1e-5, rtol=2**-7)
++
++
++@pytest.mark.parametrize("rows", ROWS)
++@pytest.mark.parametrize("geometry", GEOMETRY)
++def test_stage_matches_the_stock_mixer(geometry: str, rows: int):
++    """The whole mixer, replayed from a CUDA graph. Its GEMMs round differently, and
++    Flash's stock recurrence is another kernel, so this has a tolerance."""
++    (mixer,), config = build_mixers(geometry)
++    requests = rows // TOKENS
++    hidden_states = torch.empty(
++        rows, mixer.hidden_size, device="cuda", dtype=torch.bfloat16
++    )
++    slots = torch.zeros(requests, TOKENS, device="cuda", dtype=torch.int32)
++    accepted = torch.ones(requests, device="cuda", dtype=torch.int32)
++    metadata = {
++        mixer.prefix: GDNAttentionMetadata(
++            num_prefills=0,
++            num_prefill_tokens=0,
++            num_decodes=0,
++            num_decode_tokens=0,
++            num_spec_decodes=requests,
++            num_spec_decode_tokens=rows,
++            num_actual_tokens=rows,
++            spec_query_start_loc=torch.arange(requests + 1, device="cuda").int()
++            * TOKENS,
++            spec_state_indices_tensor=slots,
++            num_accepted_tokens=accepted,
++        )
++    }
++    pools = state_pools(mixer.local_v_heads, 2 * rows + 1)
++    if mixer.decay_lower_bound is not None:
++        # A head whose state outlives a token only because its log decay is clamped.
++        mixer.A_log.data[-1], mixer.dt_bias.data[-1] = 8, 0
++        pools[1][:, -1] *= 1e9
++    expected_pools = tuple(pool.clone() for pool in pools)
++    out = torch.empty_like(hidden_states)
++    stage = FusedGdp(
++        [mixer], DecodeConfig(geometry, 1, TOKENS, (requests,), Policy({}))
++    )
++    assert stage.supports(rows)
++    stage.prepare([rows])
++    mixer.kv_cache = pools
++    graph = capture(
++        lambda: out.copy_(
++            stage(Step(rows, metadata), mixer, Read(hidden_states, hidden_states))
++        )
++    )
++    mixer.kv_cache = expected_pools
++    pool = torch.randperm(2 * rows, device="cuda")[:rows].view(requests, TOKENS).int()
++    for step in range(STEPS):
++        if step == STEPS - 1:  # new weights, written in place as by a reload
++            for linear in (mixer.wqkv_gate, mixer.w_decay_beta, mixer.o_proj):
++                linear.weight.data.copy_(linear.weight.data.flip(1))
++        step_slots, step_accepted = windows(requests, step, pool + 1)
++        slots.copy_(step_slots)
++        accepted.copy_(step_accepted)
++        hidden_states.normal_()
++        graph.replay()
++        with set_forward_context(metadata, config):
++            expected = mixer(None, hidden_states, qkv_gate_input=hidden_states)
++        padding = (slots[:, 0] == 0).repeat_interleave(TOKENS)
++        assert not out[padding].any()
++        # On top of a BF16 ulp, 1.5 to 2.5 times the largest difference over 20 seeds
++        # on GB200: 0.010 (output), 8e-6 (conv state) and 0.0105 (recurrent state).
++        assert_close(out[~padding], expected[~padding], atol=2**-6, rtol=2**-7)
++        assert_close(pools[0], expected_pools[0], atol=2e-5, rtol=2**-7)
++        assert_close(pools[1], expected_pools[1], atol=0.02, rtol=0)
+diff --git a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_moe.py b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_moe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdd683fb311889c1c71af9d9bbb08cdd9739e800
+--- /dev/null
++++ b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_moe.py
+@@ -0,0 +1,200 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The overlapped MoE stage against the stock one, on a dummy MTP draft's MoE."""
++
++import json
++from functools import partial
++from unittest.mock import patch
++
++import pytest
++import torch
++
++from tests.models.glm5next.tp4 import run_tp4
++from tests.models.mistral.test_mistral5 import (
++    _mistral5_flash_params,
++    _mistral5_nano_params,
++)
++from vllm.config import set_current_vllm_config
++from vllm.distributed.parallel_state import get_tp_group
++from vllm.engine.arg_utils import EngineArgs
++from vllm.forward_context import set_forward_context
++from vllm.model_executor.model_loader import get_model
++from vllm.models.mistral.mistral5.nvidia import moe
++from vllm.models.mistral.mistral5.nvidia.specialized_decode import DecodeConfig
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.policy import Policy, Stages
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import Read
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.stock import Moe
++from vllm.platforms import current_platform
++from vllm.v1.worker.workspace import init_workspace_manager
++
++pytestmark = pytest.mark.skipif(
++    not (current_platform.is_cuda() and current_platform.is_device_capability(100)),
++    reason="Requires SM100",
++)
++
++PARAMS = {"nano": _mistral5_nano_params, "flash": _mistral5_flash_params}
++ROWS = (1, 2, 4, 8, 13, 16, 32, 64)
++
++
++def _build(path, model, tp_size, device):
++    """The draft's MoE with random weights, alike on every rank but for the experts."""
++    params = PARAMS[model](with_vision=False)
++    del params["dtype"]
++    params["mtp"] = {
++        "n_layers": 1,
++        "depth": 3,
++        "norm_strategy": "megatron",
++        "is_moe": True,
++        "nope": "nope",
++        "shortcut_moe": model == "nano",
++        "dsa": params["dsa"] | {"sharing": None},
++    }
++    path = path / str(device.index)
++    path.mkdir()
++    (path / "params.json").write_text(json.dumps(params))
++    config = EngineArgs(
++        model=str(path),
++        config_format="mistral",
++        skip_tokenizer_init=True,
++        load_format="dummy",
++        tensor_parallel_size=tp_size,
++        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
++        max_model_len=8192,
++    ).create_engine_config()
++    with set_current_vllm_config(config):
++        init_workspace_manager(device)
++        draft = get_model(
++            vllm_config=config,
++            model_config=config.speculative_config.draft_model_config,
++        )
++    (layer,) = draft.model.layers.values()
++    mlp = layer.mlp
++    generator = torch.Generator(device).manual_seed(0)
++    for linear in (mlp.gate, mlp.routed_expert_down_proj, mlp.routed_expert_up_proj):
++        linear.weight.data.normal_(0, 0.02, generator=generator)
++    mlp.router_biases.data.normal_(0, 0.05, generator=generator)
++    mlp.routed_expert_norm.weight.data.uniform_(0.2, 2.0, generator=generator)
++    generator.manual_seed(1 + device.index)
++    experts = mlp.experts.routed_experts
++    kernel = experts.quant_method.moe_kernel.fused_experts
++    for weight in (experts.w13_weight, experts.w2_weight):
++        weight.data.random_(0, 256, generator=generator)
++    for scale in (kernel.w1_scale, kernel.w2_scale):
++        # E8M0 2^-6 .. 2^-3: some of FC1's outputs reach the activation's clamp.
++        scale.copy_(
++            torch.randint(121, 125, scale.shape, generator=generator, device=device)
++        )
++    return config, mlp, kernel
++
++
++def _check_stage(mlp, stage, rows, generator, tolerance, cleared_on, aux):
++    """The stage gives the stock stage's output, eagerly and from a CUDA graph, while
++    either stream is behind the other."""
++    device = generator.device
++    hidden = mlp.gate.weight.size(1)
++    x, ffn = (
++        torch.empty(rows, hidden, dtype=torch.bfloat16, device=device) for _ in range(2)
++    )
++    busy = torch.randn(2048, 2048, generator=generator, device=device)
++    stock = Moe([mlp], stage.config)
++    if mlp.fuse_routed_ar_norm:
++        target = moe, "flashinfer_trtllm_fused_allreduce_norm"
++    else:
++        target = get_tp_group(), "all_reduce"
++    reduce, reduced_on = getattr(*target), []
++
++    def all_reduce(*args, **kwargs):
++        reduced_on.append(torch.cuda.current_stream())
++        return reduce(*args, **kwargs)
++
++    def run(late_side):
++        main = torch.cuda.current_stream()
++        if late_side:
++            stage.side.wait_stream(main)
++            with torch.cuda.stream(stage.side):
++                for _ in range(16):
++                    busy @ busy
++        shortcut = Read(x.clone(), x)
++        reduced_on.clear()
++        with patch.object(*target, all_reduce):
++            started = stage.start(mlp, shortcut)
++            del shortcut
++            # The main stream must not get the branch's memory meanwhile.
++            work = [torch.empty_like(x).fill_(float("nan")) for _ in range(8)]
++            work.append(busy @ busy)
++            out = stage(mlp, Read(ffn, ffn), started)
++        # Every rank's collectives need one order, so they stay on the main stream.
++        assert reduced_on == [main] * (stage.config.tp_size > 1)
++        assert cleared_on.pop() == stage.memset
++        return out
++
++    def check(replay):
++        # New inputs: what an earlier run left in memory is wrong.
++        for y in (x, ffn):
++            y.normal_(generator=generator)
++        expected = stock(mlp, Read(ffn, ffn), stock.start(mlp, Read(x, x)))
++        assert all(y.isfinite().all() and y.count_nonzero() for y in expected)
++        assert cleared_on.pop() == aux  # stock keeps its own stream
++        out = replay()
++        assert torch.equal(out.partial, expected.partial)
++        error = (out.replicated.float() - expected.replicated.float()).norm()
++        assert error <= tolerance * expected.replicated.float().norm()
++
++    for late_side in (False, True):
++        check(partial(run, late_side))
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            captured = run(late_side)
++        for _ in range(2):
++            check(lambda graph=graph, out=captured: graph.replay() or out)
++
++
++def _check(path, model, tp_size, rank, device):
++    vllm_config, mlp, kernel = _build(path, model, tp_size, device)
++    policy = Policy({"moe": "1-64:overlap"})
++    config = DecodeConfig(model, tp_size, 4, (1, 4, 16), policy)
++    generator = torch.Generator(device).manual_seed(0)
++    run_moe, tactics, aux = kernel._run_moe, kernel._tactics, kernel._aux_stream
++    cleared_on = []
++
++    def experts(fused, *args, use_fused_finalize, aux_stream, **kwargs):
++        cleared_on.append(aux_stream)
++        kwargs |= {"use_fused_finalize": fused, "aux_stream": aux_stream}
++        return run_moe(*args, **kwargs)
++
++    with (
++        torch.inference_mode(),
++        set_current_vllm_config(vllm_config),
++        vllm_config.kernel_config.ir_op_priority.set_priority(),
++    ):
++        stages = Stages(config, {"moe": [mlp]})
++        stages.prepare({"moe": ROWS})
++        stage = stages.select("moe", ROWS[0])
++        for rows in ROWS:
++            with set_forward_context(None, vllm_config, num_tokens=rows):
++                # The fused finalize adds a token's experts in the order they finish.
++                for fused, tolerance in ((True, 2e-2), (False, 0)):
++                    kernel._run_moe = partial(experts, fused)
++                    # Stock's all-reduce, plain and fused with the norm.
++                    fuse_norm = tp_size > 1 and not fused
++                    mlp.fuse_routed_ar_norm = fuse_norm
++                    mlp.experts.moe_config.skip_final_all_reduce = fuse_norm
++                    _check_stage(
++                        mlp, stage, rows, generator, tolerance, cleared_on, aux
++                    )
++        pool = {torch.cuda.Stream().cuda_stream for _ in range(64)}
++        assert not pool & {stage.side.cuda_stream, stage.memset.cuda_stream}
++        assert stage.side != stage.memset
++        kernel._tactics = None  # what FlashInfer's autotuning leaves
++        assert "autotuning" in type(stage).unsupported([mlp])
++        kernel._tactics = tactics
++
++
++@pytest.mark.usefixtures("dist_init")
++def test_nano_moe(tmp_path):
++    _check(tmp_path, "nano", 1, 0, torch.device("cuda", 0))
++
++
++@pytest.mark.distributed(num_gpus=4)
++def test_flash_moe(tmp_path):
++    run_tp4(partial(_check, tmp_path, "flash", 4))
+diff --git a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_specialized_decode.py b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_specialized_decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9e5aea8c0f8c8424961161233256694153a4e90
+--- /dev/null
++++ b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_mistral5_specialized_decode.py
+@@ -0,0 +1,476 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Mistral 5 specialized decode: configuration, and the executors on stock stages."""
++
++import argparse
++import json
++import os
++from dataclasses import replace
++
++import pytest
++import torch
++
++import vllm.benchmarks.forward.capture as forward_capture
++from tests.models.mistral.test_mistral5 import (
++    _mistral5_flash_params,
++    _mistral5_nano_params,
++)
++from tests.utils import multi_gpu_marks
++from vllm import LLM, SamplingParams
++from vllm.benchmarks.forward.capture import ForwardBench
++from vllm.benchmarks.forward.main import add_cli_args, run_case
++from vllm.benchmarks.forward.shapes import parse_case
++from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
++from vllm.distributed.parallel_state import graph_capture
++from vllm.engine.arg_utils import EngineArgs
++from vllm.forward_context import get_forward_context, override_forward_context
++from vllm.model_executor.model_loader import get_model
++from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
++    SparseMQAMetadata,
++    SparseMQAMetadataBuilder,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
++    TP_SIZE,
++    DecodeConfig,
++    _model,
++    specialized_decode_config,
++    stock,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.policy import (
++    IMPLEMENTATIONS,
++    Policy,
++    Stages,
++    _load,
++    rows_table,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.runtime.decode import (
++    captured_step,
++    target_modules,
++)
++from vllm.models.mistral.mistral5.nvidia.specialized_decode.stages import STAGES
++from vllm.platforms import current_platform
++from vllm.transformers_utils.configs.mistral import adapt_config_dict
++from vllm.utils.network_utils import get_open_port
++from vllm.v1.kv_cache_interface import AttentionSpec
++
++PARAMS = {"nano": _mistral5_nano_params, "flash": _mistral5_flash_params}
++# Every kind of block: GDP and sparse MQA, with a dense FFN, an MoE and none.
++PATTERN = "M-M*EMEM*EM-"
++NUM_REQUESTS = (1, 5, 16)
++BACKEND = {"decode_backend": "latency_specialized"}
++STOCK_POLICY = {"gdp": "", "attention": "", "moe": ""}
++# Settings that the stock decode takes and one of the default's stages can't.
++STOCK_STAGES = [
++    ("gdp", {"mamba_ssm_cache_dtype": "bfloat16"}),
++    ("gdp", {"mamba_cache_dtype": "float32"}),
++    ("gdp", {"mamba_cache_dtype": "float16"}),
++    ("attention", {"linear_backend": "flashinfer_cutlass"}),
++    ("moe", {"moe_backend": "humming"}),
++]
++needs_blackwell = pytest.mark.skipif(
++    not (
++        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
++    ),
++    reason="needs SM100 or SM103",
++)
++needs_sm100 = pytest.mark.skipif(
++    not (current_platform.is_cuda() and current_platform.is_device_capability(100)),
++    reason="Requires SM100",
++)
++
++
++def test_rows_table_later_items_win():
++    assert rows_table("1-3:a,2:stock") == {1: "a", 2: "stock", 3: "a"}
++
++
++@pytest.mark.parametrize(
++    ("entries", "error"),
++    [
++        ({"mixer": "1:stock"}, "Unknown"),
++        ({"moe": "1:missing"}, "Unknown"),
++        ({"moe": "stock"}, "is not 'rows:implementation'"),
++    ],
++)
++def test_policy_rejects_bad_entries(entries: dict[str, str], error: str):
++    with pytest.raises(ValueError, match=error):
++        Policy(entries)
++
++
++def test_registered_implementations_exist():
++    for stage in STAGES:
++        for choice in IMPLEMENTATIONS[stage.name]:
++            assert issubclass(_load(stage.name, choice), stage)
++
++
++class _EvenRowsMoe(stock.Moe):
++    def supports(self, rows):
++        return rows % 2 == 0
++
++
++def test_stage_runs_only_the_rows_it_was_prepared_for(monkeypatch):
++    monkeypatch.setattr(stock, "EvenRowsMoe", _EvenRowsMoe, raising=False)
++    monkeypatch.setitem(IMPLEMENTATIONS["moe"], "even", "stock:EvenRowsMoe")
++    policy = Policy({"moe": "1-4:even"})
++    stages = Stages(DecodeConfig("nano", 1, 4, (1, 2), policy), {"moe": []})
++    stages.prepare({"moe": range(1, 9)})
++    even = [r for r in range(1, 9) if type(stages.select("moe", r)) is _EvenRowsMoe]
++    assert even == [2, 4]
++
++
++class _UnsupportedMoe(stock.Moe):
++    @classmethod
++    def unsupported(cls, modules):
++        return "another GPU"
++
++
++def test_only_a_requested_stage_must_run(monkeypatch):
++    monkeypatch.setattr(stock, "UnsupportedMoe", _UnsupportedMoe, raising=False)
++    monkeypatch.setitem(IMPLEMENTATIONS["moe"], "new", "stock:UnsupportedMoe")
++    entries = {"moe": "1-4:new"}
++
++    def prepare(policy: Policy) -> Stages:
++        stages = Stages(DecodeConfig("nano", 1, 4, (1,), policy), {"moe": []})
++        stages.prepare({"moe": range(1, 5)})
++        return stages
++
++    assert type(prepare(Policy({}, entries)).select("moe", 4)) is stock.Moe
++    with pytest.raises(ValueError, match="new moe stage needs another GPU"):
++        prepare(Policy(entries, entries))
++
++
++@pytest.mark.parametrize("model", list(PARAMS))
++def test_model_geometry(model: str):
++    """Both released configs match exactly; another width names what differs."""
++    config = adapt_config_dict(PARAMS[model](with_vision=False), defaults={})
++    assert _model(config) == (model, [])
++    config.moe_latent_size += 256
++    name, differences = _model(config)
++    assert name == model
++    assert [d.partition("=")[0] for d in differences] == ["moe_latent_size"]
++
++
++def config_checkpoint(path, model: str) -> str:
++    """A config-only checkpoint with the released widths and a short pattern."""
++    params = PARAMS[model](with_vision=False)
++    del params["dtype"]
++    sharing = ",".join("full" if c == "*" else "off" for c in PATTERN)
++    params["dsa"] |= {"sharing": sharing}
++    params |= {
++        "n_layers": len(PATTERN),
++        "hybrid_layer_pattern": PATTERN,
++        "mtp": {
++            "n_layers": 1,
++            "depth": 3,
++            "norm_strategy": "megatron",
++            "is_moe": True,
++            "nope": "nope",
++            "shortcut_moe": model == "nano",
++            "dsa": params["dsa"] | {"sharing": None},
++        },
++    }
++    (path / "params.json").write_text(json.dumps(params))
++    return str(path)
++
++
++def engine_config(path, model: str = "nano", **settings) -> VllmConfig:
++    """The defaults of a server with MTP, on a measured GPU count."""
++    vllm_config = EngineArgs(
++        config_checkpoint(path, model),
++        load_format="dummy",
++        config_format="mistral",
++        skip_tokenizer_init=True,
++        max_model_len=8192,
++        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
++        **settings,
++    ).create_engine_config()
++    vllm_config.parallel_config.tensor_parallel_size = TP_SIZE[model]
++    return vllm_config
++
++
++@pytest.fixture
++def sm100(monkeypatch):
++    monkeypatch.setattr(current_platform, "is_device_capability", lambda sm: sm == 100)
++
++
++@pytest.fixture
++def debug_log(monkeypatch):
++    """New processes log which rows the executors capture."""
++    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
++    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
++
++
++@needs_blackwell
++@pytest.mark.parametrize("model", list(PARAMS))
++def test_on_by_default_where_measured(tmp_path, sm100, model: str):
++    vllm_config = engine_config(tmp_path, model)
++    config = specialized_decode_config(vllm_config)
++    assert config is not None and config.requests[-1] == 16
++    assert config.policy.entries == {
++        "gdp": "4-64:fused",
++        "attention": "4-64:fused",
++        "moe": "1-64:overlap",
++    }
++    spec = AttentionSpec(
++        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
++    )
++
++    def updates_draft_metadata() -> bool:
++        builder = SparseMQAMetadataBuilder(spec, [], vllm_config, torch.device("cuda"))
++        return builder.supports_draft_decode_metadata_update
++
++    # Upstream #77292 enables fused draft metadata updates for stock and TP.
++    assert updates_draft_metadata()
++    vllm_config.additional_config = {"decode_backend": "stock"}
++    assert specialized_decode_config(vllm_config) is None
++    assert updates_draft_metadata()
++
++
++@needs_blackwell
++def test_stock_by_default_elsewhere(tmp_path, sm100, monkeypatch):
++    vllm_config = engine_config(tmp_path)
++
++    def explicit(**extra):
++        vllm_config.additional_config = extra
++        try:
++            return specialized_decode_config(vllm_config)
++        finally:
++            vllm_config.additional_config = {}
++
++    # Setting -> what an explicit request says it needs, None if that runs.
++    parallel, kernel = vllm_config.parallel_config, vllm_config.kernel_config
++    compilation = vllm_config.compilation_config
++    for target, name, value, need in (
++        (parallel, "tensor_parallel_size", 2, "parallel size 1 for nano"),
++        (vllm_config, "speculative_config", None, "a one-layer MoE MTP"),
++        (vllm_config.load_config, "load_format", "modelexpress", "no ModelExpress"),
++        (kernel, "enable_flashinfer_autotune", True, None),
++        (compilation, "cudagraph_mode", CUDAGraphMode.NONE, None),
++        (current_platform, "is_device_capability", lambda sm: sm == 103, None),
++        (current_platform, "is_device_capability", lambda sm: sm == 90, "SM100"),
++    ):
++        with monkeypatch.context() as patch:
++            patch.setattr(target, name, value)
++            assert specialized_decode_config(vllm_config) is None
++            for request in (BACKEND, {"policy": {"gdp": "4:stock"}}):
++                if need is None:
++                    assert explicit(**request) is not None
++                else:
++                    with pytest.raises(ValueError, match=need):
++                        explicit(**request)
++    with pytest.raises(ValueError, match="is not a dict"):
++        explicit(policy="4:stock")
++    with pytest.raises(ValueError, match="auto/stock/latency_specialized"):
++        explicit(decode_backend="fast")
++
++
++@needs_sm100
++@pytest.mark.usefixtures("dist_init", "workspace_init")
++@pytest.mark.parametrize(("stage", "settings"), STOCK_STAGES)
++def test_only_the_stage_that_cannot_run_is_stock(tmp_path, stage: str, settings):
++    """By default a setting that one stage can't take puts that stage on stock. A policy
++    that names the stage raises."""
++    vllm_config = engine_config(tmp_path, **settings)
++    config = specialized_decode_config(vllm_config)
++    assert config is not None
++    with set_current_vllm_config(vllm_config):
++        modules = target_modules(get_model(vllm_config=vllm_config))
++
++    def prepare(policy: Policy) -> Stages:
++        stages = Stages(replace(config, policy=policy), modules)
++        stages.prepare(dict.fromkeys(modules, (4,)))
++        return stages
++
++    default = config.policy.entries
++    prepared = prepare(config.policy).prepared
++    assert {name for name, _ in prepared} == set(default) - {stage}
++    with pytest.raises(ValueError, match=f"{stage} stage needs"):
++        prepare(Policy({stage: default[stage]}, default))
++
++
++def _check_other_batches_run_stock(rows: int) -> None:
++    """A captured verify step of up to 16 requests is planned, but not in a PIECEWISE
++    graph, nor if any layer's metadata has a prompt."""
++    if not torch.cuda.is_current_stream_capturing():
++        return
++    assert (captured_step(rows, (4,)) is not None) == (rows <= 64)
++    context = get_forward_context()
++    layers = context.attn_metadata
++    assert isinstance(layers, dict)
++    others = [replace(context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)]
++    for name, layer in layers.items():
++        prompts = "prefill" if isinstance(layer, SparseMQAMetadata) else "num_prefills"
++        metadata = layers | {name: replace(layer, **{prompts: 1})}
++        others.append(replace(context, attn_metadata=metadata))
++    for other in others:
++        with override_forward_context(other):
++            assert captured_step(rows, (4,)) is None
++
++
++class _ExecutorBench(ForwardBench):
++    """Runs one speculative step as stock eagerly, then as the executors' CUDA graph."""
++
++    def _capture_and_time(self) -> torch.Tensor:
++        target = self.runner.model
++        draft = self.runner.speculator.model
++        (draft_layer,) = draft.model.layers.values()
++        blocks = [*target.model.layers, draft_layer]
++        # Stock's sparse attention and MoE differ from run to run. The graph gets the
++        # eager run's outputs, so everything around them has to match exactly.
++        ops = [b.self_attn.attn for b in blocks if hasattr(b.self_attn, "attn")]
++        ops += [b.mlp.experts for b in blocks if isinstance(b.mlp, MistralLatentMoE)]
++        reference: list[torch.Tensor] | None = None
++        inputs: list[torch.Tensor] = []
++        outputs: list[torch.Tensor] = []
++        drafted: list[torch.Tensor] = []
++
++        def reuse_output(module, args, output):
++            inputs.extend(x.clone() for x in args)
++            outputs.append(output.clone())
++            if reference is not None:
++                return reference[len(outputs) - 1].clone()
++
++        hooks = [op.register_forward_hook(reuse_output) for op in ops]
++        hooks += [
++            draft.register_forward_hook(
++                lambda m, args, out: drafted.append(out.clone())
++            ),
++            blocks[0].self_attn.register_forward_hook(
++                lambda m, args, out: _check_other_batches_run_stock(len(out))
++            ),
++        ]
++        saved = [view.clone() for view in self.state_views]
++
++        def run() -> list[torch.Tensor]:
++            for results in (inputs, outputs, drafted):
++                results.clear()
++            for view, state in zip(self.state_views, saved, strict=True):
++                view.copy_(state)
++            hidden = self._run_model()
++            return [hidden, self.drafter.tokens, *drafted, *inputs]
++
++        stock = [x.clone() for x in run()]
++        stock_state = [view.clone() for view in self.state_views]
++        reference = list(outputs)
++        with graph_capture(self.device) as context:
++            run()
++            context.stream.synchronize()
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, stream=context.stream):
++                hidden = run()
++        graph.replay()
++        torch.accelerator.synchronize()
++        self.result["equal"] = [
++            torch.equal(a, b)
++            for a, b in zip(
++                [*stock, *stock_state], [*hidden, *self.state_views], strict=True
++            )
++        ]
++        for hook in hooks:
++            hook.remove()
++        return hidden[0]
++
++
++def run_bench(
++    rank: int,
++    tp_size: int,
++    port: int,
++    path: str,
++    bench: type[ForwardBench] = _ExecutorBench,
++    policy: dict[str, str] | None = None,
++    context: int = 4096,
++) -> None:
++    os.environ |= {
++        "RANK": str(rank),
++        "LOCAL_RANK": str(rank),
++        "WORLD_SIZE": str(tp_size),
++        "MASTER_ADDR": "127.0.0.1",
++        "MASTER_PORT": str(port),
++    }
++    llm = LLM(
++        path,
++        load_format="dummy",
++        config_format="mistral",
++        skip_tokenizer_init=True,
++        tensor_parallel_size=tp_size,
++        distributed_executor_backend="external_launcher",
++        max_model_len=8192,
++        max_num_seqs=24,
++        max_num_batched_tokens=8192,
++        gpu_memory_utilization=0.5,
++        enable_prefix_caching=False,
++        compilation_config={"cudagraph_mode": "NONE"},
++        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
++        additional_config=BACKEND | {"policy": STOCK_POLICY | (policy or {})},
++    )
++    runner = llm.llm_engine.model_executor.driver_worker.worker.model_runner
++    # Dummy weights use one seed: tell parameters of the same shape apart.
++    with torch.no_grad():
++        for model in (runner.model, runner.speculator.model):
++            for i, param in enumerate(model.parameters()):
++                if param.dtype in (torch.bfloat16, torch.float32):
++                    param.mul_(1 + (i % 64) / 64)
++    parser = argparse.ArgumentParser()
++    add_cli_args(parser)
++    args = parser.parse_args(["--load-format=dummy", "--exclude-sampler"])
++    forward_capture.ForwardBench = bench
++    with torch.inference_mode(), set_current_vllm_config(runner.vllm_config):
++        for num_reqs in (*NUM_REQUESTS, 24):  # 24 requests run stock
++            case = parse_case(f"v{num_reqs}={num_reqs}*4@{context}:3")
++            result = run_case(runner, case, args, SamplingParams(temperature=0))
++            assert all(result["equal"]), (num_reqs, result["equal"])
++
++
++@needs_blackwell
++@pytest.mark.parametrize(
++    ("model", "tp_size"),
++    [("nano", 1), pytest.param("flash", 4, marks=multi_gpu_marks(num_gpus=4))],
++)
++def test_stock_stages_match_stock_decode(
++    tmp_path, capfd: pytest.CaptureFixture, debug_log, model: str, tp_size: int
++):
++    """With every stage on stock, the executors' graphs give the stock forward's hidden
++    states (target and every draft step), draft tokens, attention and MoE inputs, KV
++    cache and recurrent states, bit for bit."""
++    torch.multiprocessing.spawn(
++        run_bench,
++        args=(tp_size, get_open_port(), config_checkpoint(tmp_path, model)),
++        nprocs=tp_size,
++    )
++    log = capfd.readouterr().out
++    for num_reqs in NUM_REQUESTS:
++        assert f"captures {4 * num_reqs} target rows" in log
++        assert f"captures {4 * num_reqs} draft rows." in log
++        assert f"captures {num_reqs} draft rows." in log
++    assert "captures 24 draft rows" not in log
++    assert "the engine captures none" in log
++    assert "the others are stock: none." in log
++
++
++@needs_sm100
++@pytest.mark.parametrize("stock_stages", [{}, dict(STOCK_STAGES)], ids=["none", "all"])
++def test_engine_default(
++    tmp_path, capfd: pytest.CaptureFixture, debug_log, stock_stages: dict[str, dict]
++):
++    """The default starts and serves, also with settings that none of its stages can
++    run."""
++    settings = {k: v for item in stock_stages.values() for k, v in item.items()}
++    llm = LLM(
++        config_checkpoint(tmp_path, "nano"),
++        load_format="dummy",
++        config_format="mistral",
++        skip_tokenizer_init=True,
++        max_model_len=8192,
++        max_num_seqs=2,
++        gpu_memory_utilization=0.5,
++        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
++        **settings,
++    )
++    params = SamplingParams(max_tokens=16, ignore_eos=True, detokenize=False)
++    (output,) = llm.generate({"prompt_token_ids": [1] * 64}, params)
++    assert len(output.outputs[0].token_ids) == 16
++    log = capfd.readouterr().out
++    assert "captures 8 target rows" in log
++    for stage in ("gdp", "attention", "moe"):
++        is_stock = stage in stock_stages
++        assert (f"Running the stock {stage} stage. " in log) == is_stock
+diff --git a/tests/models/mistral/test_mistral5.py b/tests/models/mistral/test_mistral5.py
+index 4df95661ed6fd1261c7c173e744ed4d1488fc756..9b9f1519fc2b967dc928a12685c4639f6a9336b9 100644
+--- a/tests/models/mistral/test_mistral5.py
++++ b/tests/models/mistral/test_mistral5.py
+@@ -11,6 +11,7 @@ from typing import Any
+ import pytest
+ import torch
+
++from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+ from vllm.model_executor.layers.linear import LinearBase
+ from vllm.model_executor.layers.quantization import get_quantization_config
+ from vllm.models.mistral.common.layer_pattern import (
+@@ -29,6 +30,7 @@ from vllm.models.mistral.mistral5.nvidia.model import (
+ from vllm.models.mistral.mistral5.nvidia.mtp import map_mistral5_mtp_weight_name
+ from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+     MistralSparseMQABackend,
++    SparseMQAMetadataBuilder,
+ )
+ from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
+ from vllm.platforms import current_platform
+@@ -36,6 +38,7 @@ from vllm.transformers_utils.configs.mistral import (
+     adapt_config_dict,
+     get_mistral5_mtp_config,
+ )
++from vllm.v1.kv_cache_interface import AttentionSpec
+
+ MISTRAL5_FLASH_PATTERN = (
+     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM"
+@@ -726,6 +729,31 @@ def test_mistral5_sparse_mqa_sm100_kernel_selection():
+         sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
+
+
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++def test_mistral5_sparse_mqa_draft_decode_update():
++    """The update undoes what a later build left in the builder's buffer."""
++    config = SimpleNamespace(
++        additional_config={"decode_backend": "stock"},
++        parallel_config=SimpleNamespace(
++            decode_context_parallel_size=1, tensor_parallel_size=1
++        ),
++        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
++    )
++    spec = AttentionSpec(
++        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
++    )
++    builder = SparseMQAMetadataBuilder(spec, [], config, torch.device("cuda"))
++
++    def build(query_lens: list[int]):
++        batch = BatchSpec(seq_lens=[100, 200, 300], query_lens=query_lens)
++        return builder.build(0, create_common_attn_metadata(batch, 64, "cuda"))
++
++    metadata = build([1, 1, 1])
++    build([2, 1, 1])
++    builder.update_draft_decode_metadata(metadata)
++    assert metadata.token_to_req.tolist() == [0, 1, 2]
++
++
+ def test_mistral5_clamped_relu2_moe_activation_plumbing():
+     from vllm.model_executor.layers.fused_moe.activation import (
+         ApplyMoEActivationConfig,
+diff --git a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
+index 3fc3974de5e2e2303337bc03cce0070c550197ea..461c526a9bbf8138896b4a8c2ed55614258d09b8 100644
+--- a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
++++ b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
+@@ -17,6 +17,7 @@ from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
+ from vllm.models.deepseek_v41.sparse_mla import (
+     DeepseekV4SparseMLABackend as DeepseekV41SparseMLABackend,
+ )
++from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerMetadataBuilder
+ from vllm.platforms import current_platform
+ from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+ from vllm.v1.attention.backend import CommonAttentionMetadata
+@@ -305,6 +306,49 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
+     torch.testing.assert_close(decode.seq_lens.flatten(), expected_seq_lens)
+
+
++@requires_accelerator
++def test_packed_indexer_draft_decode_refresh_recomputes_slots(monkeypatch):
++    """The Kimi-K3 builder derives its slots from the block table, so the refresh must
++    follow the sequence lengths. Padding requests, without a manager slot, stay PAD
++    and empty, although the draft step advances their sequence length."""
++    monkeypatch.setattr(indexer_module, "has_deep_gemm", lambda: False)
++    device = torch.device(DEVICE_TYPE)
++    num_reqs, block_size = 3, 64
++    builder = object.__new__(KimiK3IndexerMetadataBuilder)
++    builder.dcp_world_size = 1
++    builder.compress_ratio = 1
++    builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
++    builder.kv_cache_spec = SimpleNamespace(block_size=block_size, num_states=64)
++    builder.cp_kv_cache_interleave_size = 1
++    builder.input_slot_mapping = torch.tensor([0, 0, -1], dtype=torch.int64, device=device)
++    block_table = torch.tensor(
++        [[5, 7], [2, 9], [4, 6]], dtype=torch.int32, device=device
++    )
++    metadata = DeepseekV32IndexerMetadata(
++        seq_lens=torch.tensor([64, 65, 1], dtype=torch.int32, device=device),
++        max_seq_len=128,
++        slot_mapping=torch.full((num_reqs,), 123, dtype=torch.int64, device=device),
++        num_decodes=num_reqs,
++        num_decode_tokens=num_reqs,
++        num_prefills=0,
++        num_prefill_tokens=0,
++        decode=DeepSeekV32IndexerDecodeMetadata(
++            block_table=torch.zeros_like(block_table),
++            seq_lens=torch.zeros((num_reqs, 1), dtype=torch.int32, device=device),
++            decode_lens=torch.zeros(num_reqs, dtype=torch.int32, device=device),
++            requires_padding=False,
++            schedule_metadata=torch.zeros(1, dtype=torch.int32, device=device),
++        ),
++        block_table=block_table,
++    )
++
++    builder.update_draft_decode_metadata(metadata)
++
++    assert metadata.slot_mapping.tolist() == [5 * 64 + 63, 9 * 64, -1]
++    assert metadata.decode is not None
++    assert metadata.decode.seq_lens.flatten().tolist() == [64, 65, 0]
++
++
+ @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+ @pytest.mark.parametrize(
+     "query_lens", [[1], [0, 257, 1, 0, 3], [6] * 64, [2, 6, 4, 0], [0, 0, 0]]
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
+index 4f2741c6a8a1d02d38bb2900d2f05ce6964fc50d..9e7192c6a929ba5c47d16e87c71f3245f0c0de5b 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/README.md
+@@ -9,8 +9,8 @@ the FlashInfer `cute_dsl_fused_moe` tactic. A call takes the smallest bucket
+ holding its token count, or the largest. A shape without a table runs
+ FlashInfer's default tactic.
+
+-Leave out the tactics that can hang FlashInfer < 0.7.8
+-([flashinfer#10950](https://github.com/flashinfer-ai/flashinfer/issues/10950)): route
++Leave out the tactics that can hang FlashInfer < 0.7.8 when other kernels compete for
++SMs ([flashinfer#10950](https://github.com/flashinfer-ai/flashinfer/issues/10950)): route
+ tile 16 with a `[2, 1]` FC1 cluster and FC1 `k_steps` 4, for example
+ `[16, [[256, 16], [2, 1], false], ..., [4, 4], false]`.
+
+@@ -18,10 +18,6 @@ The B300 tables were tuned on GB300, before those tactics were known: such picks
+ FC1 `k_steps` 8 here instead of the tuned 4. Where ranks tuned different picks, the
+ table holds rank 0's.
+
+-FlashInfer 0.7.7's FC1 can hang when other kernels compete for SMs if the route tile
+-is 16, the FC1 cluster is `[2, 1]` and the FC1 `k_steps` is 4 (flashinfer#10950).
+-The B200 table of Flash has no such tactic.
+-
+ | Table | Model / Shape | Quantization | GPU |
+ | --- | --- | --- | --- |
+ | `E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json` | Mistral 5 Nano TP1 | W4A8 (MXFP4/MXFP8) | B200 |
+diff --git a/vllm/models/kimi_k3/common/dsa_cache.py b/vllm/models/kimi_k3/common/dsa_cache.py
+index 345fe0137ca7d271b0160a4d7cedfad99a425605..94e979645f57a9145982f7507fcf7852bea9be29 100644
+--- a/vllm/models/kimi_k3/common/dsa_cache.py
++++ b/vllm/models/kimi_k3/common/dsa_cache.py
+@@ -131,14 +131,20 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         self,
+         metadata: DeepseekV32IndexerMetadata,
+     ) -> None:
+-        super().update_draft_decode_metadata(metadata)
+         if metadata.decode is None or metadata.num_decode_tokens == 0:
+             return
+         n = metadata.num_decode_tokens
+         assert metadata.block_table is not None
++        manager_slots = self.input_slot_mapping[:n]
++        # A draft step advances padding rows too. Under DCP a negative slot
++        # may instead belong to another rank, so preserve its global length.
++        if self.dcp_world_size == 1:
++            seq_lens = metadata.seq_lens[:n] * (manager_slots >= 0)
++            metadata = replace(metadata, seq_lens=seq_lens)
++        super().update_draft_decode_metadata(metadata)
+         get_compressed_slot_mapping(
+             n,
+-            self.input_slot_mapping[:n],
++            manager_slots,
+             self.arange_buffer[: n + 1],
+             metadata.seq_lens[:n],
+             metadata.block_table[:n],
+diff --git a/vllm/models/mistral/mistral5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+index 5efc35a9664a7727ff383f20e31274e6ca9e730b..49c25fb93bacad9d5a1bc38d0f7c6adc1eb9dad1 100644
+--- a/vllm/models/mistral/mistral5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -17,7 +17,7 @@ linear-attention, MoE, and quantization stacks:
+ """
+
+ from collections.abc import Callable, Iterable, Sequence
+-from typing import ClassVar, cast
++from typing import TYPE_CHECKING, ClassVar, cast
+
+ import regex as re
+ import torch
+@@ -93,6 +93,9 @@ from vllm.models.mistral.mistral5.nvidia.sp_residual import (
+ from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+     MistralSparseMQAAttention,
+ )
++from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
++    specialized_decode_config,
++)
+ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
+     WideRead,
+     WideReadResult,
+@@ -104,6 +107,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+
++if TYPE_CHECKING:
++    from vllm.v1.worker.gpu.model_states.interface import ModelState
++
++    from .mtp import Mistral5MTP
++    from .specialized_decode.runtime.decode import SpecializedDecode
++
+ _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
+ _CONNECTION_LOGIT = re.compile(
+     r"^(attention|ffn|shortcut_moe)"
+@@ -384,6 +393,20 @@ class Mistral5DecoderLayer(nn.Module):
+             return (mixer_read, shortcut_read)
+         return (mixer_read,)
+
++    def ffn_read(self) -> WideRead:
++        """The read of this block's FFN, after the mixer's write."""
++        assert self.ffn_wide_residual is not None
++        assert self.post_attention_layernorm is not None
++        assert self.mlp is not None
++        return WideRead(
++            self.ffn_wide_residual,
++            self.post_attention_layernorm,
++            self.mlp.shared_experts.w1
++            if isinstance(self.mlp, MistralLatentMoE)
++            else self.mlp.w1,
++            store_normed=False,
++        )
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -452,17 +475,7 @@ class Mistral5DecoderLayer(nn.Module):
+                     self.ffn_wide_residual, self.post_attention_layernorm
+                 )
+             else:
+-                ffn_w1 = (
+-                    self.mlp.shared_experts.w1
+-                    if isinstance(self.mlp, MistralLatentMoE)
+-                    else self.mlp.w1
+-                )
+-                ffn_read = WideRead(
+-                    self.ffn_wide_residual,
+-                    self.post_attention_layernorm,
+-                    ffn_w1,
+-                    store_normed=False,
+-                )
++                ffn_read = self.ffn_read()
+             residual_streams, (ffn_result,) = connection.write_and_read(
+                 residual_streams,
+                 update,
+@@ -753,6 +766,12 @@ def prepare_mistral5_weights(
+     )
+
+
++def _specialized_model_state_cls() -> type["ModelState"]:
++    from .specialized_decode.runtime.model_state import SpecializedDecodeModelState
++
++    return SpecializedDecodeModelState
++
++
+ class Mistral5ForCausalLM(
+     nn.Module,
+     Mistral5HybridState,
+@@ -798,6 +817,12 @@ class Mistral5ForCausalLM(
+         )
+         self._init_moe_metadata()
+
++        self.specialized_decode_config = specialized_decode_config(vllm_config)
++        # Built by the model state once the weights are loaded.
++        self.specialized_decode: SpecializedDecode | None = None
++        if self.specialized_decode_config is not None:
++            self.get_model_state_cls = _specialized_model_state_cls
++
+     def _init_moe_metadata(self) -> None:
+         self.expert_weights = []
+         self.moe_layers = []
+@@ -872,11 +897,19 @@ class Mistral5ForCausalLM(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        if self.specialized_decode is not None:
++            step = self.specialized_decode.plan(positions, intermediate_tensors)
++            if step is not None:
++                return self.specialized_decode.run(step, input_ids, inputs_embeds)
+         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+
++    def configure_mtp_draft(self, draft: "Mistral5MTP") -> None:
++        # Not a submodule: the model state hands it to the specialized decode.
++        object.__setattr__(self, "mtp_draft", draft)
++
+     def _packed_weights_mapper(self) -> WeightsMapper:
+         stacked: dict[str, tuple[str, int | str]] = {}
+         for idx, spec in enumerate(self.model.layer_specs):
+@@ -967,6 +1000,20 @@ class Mistral5ForConditionalGeneration(
+                 vllm_config.model_config.hf_text_config.rms_norm_eps
+             )
+         self._sync_moe_metadata_from_language_model()
++        if self.language_model.specialized_decode_config is not None:
++            self.get_model_state_cls = self.language_model.get_model_state_cls
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++        **kwargs: object,
++    ) -> torch.Tensor | IntermediateTensors:
++        return self.language_model(
++            input_ids, positions, intermediate_tensors, inputs_embeds
++        )
+
+     def _sync_moe_metadata_from_language_model(self) -> None:
+         lm = self.language_model
+diff --git a/vllm/models/mistral/mistral5/nvidia/mtp.py b/vllm/models/mistral/mistral5/nvidia/mtp.py
+index 67f5713b3b2204756436766dad3cce8a5878b680..99c990f7dbcc724a294d22d603e8c2ab68160f05 100644
+--- a/vllm/models/mistral/mistral5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mtp.py
+@@ -4,7 +4,7 @@
+
+ import copy
+ from collections.abc import Iterable
+-from typing import ClassVar
++from typing import TYPE_CHECKING, ClassVar
+
+ import regex as re
+ import torch
+@@ -43,6 +43,9 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+ )
+ from vllm.platforms import current_platform
+
++if TYPE_CHECKING:
++    from .specialized_decode.runtime.draft import SpecializedDraft
++
+ _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
+
+
+@@ -269,6 +272,21 @@ class Mistral5MTPModel(nn.Module):
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+
++    def project_inputs(
++        self,
++        input_ids: torch.Tensor,
++        hidden_states: torch.Tensor,
++        inputs_embeds: torch.Tensor | None,
++    ) -> torch.Tensor:
++        if inputs_embeds is None:
++            inputs_embeds = self.embed_input_ids(input_ids)
++        if self.norm_e is not None:
++            assert self.norm_h is not None
++            inputs_embeds = self.norm_e(inputs_embeds)
++            hidden_states = self.norm_h(hidden_states)
++
++        return self.eagle_linear(inputs_embeds, hidden_states)
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -277,14 +295,7 @@ class Mistral5MTPModel(nn.Module):
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         del positions
+-        if inputs_embeds is None:
+-            inputs_embeds = self.embed_input_ids(input_ids)
+-        if self.norm_e is not None:
+-            assert self.norm_h is not None
+-            inputs_embeds = self.norm_e(inputs_embeds)
+-            hidden_states = self.norm_h(hidden_states)
+-
+-        x = self.eagle_linear(inputs_embeds, hidden_states)
++        x = self.project_inputs(input_ids, hidden_states, inputs_embeds)
+         residual: torch.Tensor | None = None
+         for i in range(self.config.num_hidden_layers):
+             layer = self.layers[str(self.layer_offset + i)]
+@@ -365,6 +376,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+             draft_hf_config.vocab_size,
+             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
+         )
++        # Built by the target's model state if the target runs specialized decode.
++        self.specialized_decode: SpecializedDraft | None = None
+
+     def embed_input_ids(
+         self,
+@@ -391,6 +404,12 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         hidden_states: torch.Tensor,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if self.specialized_decode is not None:
++            step = self.specialized_decode.plan(positions)
++            if step is not None:
++                return self.specialized_decode.run(
++                    step, input_ids, hidden_states, inputs_embeds
++                )
+         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a351d51e9e79922effd07faacff23eb663e1ef2
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py
+@@ -0,0 +1,230 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Mistral 5 NemoChonk specialized decode on NVIDIA Blackwell: executors that run the
++FULL-graph speculative decode steps of the target and its MTP draft as a chain of
++replaceable stages. Every other step runs the stock forward. `stages.py` defines what
++plugs in, `policy.py` when it runs.
++
++On by default for the deployments it was measured on; every other one runs the stock
++decode. In `additional_config`, `"decode_backend": "stock"` turns it off, and
++`"latency_specialized"` or a `"policy"` requires it: an unsupported deployment raises.
++"""
++
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++from transformers import PreTrainedConfig
++
++import vllm.envs as envs
++from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
++from vllm.config.compilation import (
++    decode_cudagraph_capture_grid,
++    decode_cudagraph_capture_max_tokens,
++    decode_cudagraph_capture_shapes,
++)
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++from vllm.utils.import_utils import has_cutedsl
++
++from .policy import DEFAULT, Policy
++
++logger = init_logger(__name__)
++
++NUM_SPECULATIVE_TOKENS = 3
++MAX_REQUESTS = 16
++TP_SIZE = {"nano": 1, "flash": 4}
++
++_COMMON_GEOMETRY = {
++    "head_dim": 256,
++    "num_key_value_heads": 1,
++    "linear_key_head_dim": 128,
++    "linear_value_head_dim": 64,
++    "linear_conv_kernel_dim": 4,
++    "linear_num_householder": 3,
++    "num_residual_streams": 3,
++    "index_topk": 2048,
++    "index_head_dim": 128,
++    "dsa_fp8_indexer": True,
++    "n_routed_experts": 512,
++    "num_experts_per_tok": 10,
++    "n_shared_experts": 1,
++    "n_group": 1,
++    "scoring_func": "sigmoid",
++    "use_load_balancing_bias": True,
++    "activation_tanh_clamp_scale": 16.0,
++}
++GEOMETRY: dict[str, dict[str, Any]] = {
++    "nano": _COMMON_GEOMETRY
++    | {
++        "hidden_size": 3072,
++        "intermediate_size": 12288,
++        "num_attention_heads": 16,
++        "linear_num_key_heads": 24,
++        "linear_decay_lower_bound": None,
++        "index_n_heads": 4,
++        "moe_intermediate_size": 4096,
++        "moe_latent_size": 768,
++        "router_bias_space": "score",
++    },
++    "flash": _COMMON_GEOMETRY
++    | {
++        "hidden_size": 5632,
++        "intermediate_size": 22528,
++        "num_attention_heads": 32,
++        "linear_num_key_heads": 40,
++        "linear_decay_lower_bound": -20.0,
++        "index_n_heads": 8,
++        "moe_intermediate_size": 7168,
++        "moe_latent_size": 1536,
++        "router_bias_space": "logit",
++    },
++}
++
++
++@dataclass(frozen=True, slots=True)
++class DecodeConfig:
++    model: str  # "nano" or "flash"
++    tp_size: int
++    q: int  # verify tokens per request, 1 + K
++    requests: tuple[int, ...]  # the captured request counts up to MAX_REQUESTS
++    policy: Policy
++
++
++def _model(config: PreTrainedConfig) -> tuple[str, list[str]]:
++    """The closest supported model and the config's differences from it."""
++    differences = {
++        model: [
++            f"{name}={expected}"
++            for name, expected in geometry.items()
++            if getattr(config, name, None) != expected
++        ]
++        for model, geometry in GEOMETRY.items()
++    }
++    model = min(differences, key=lambda name: len(differences[name]))
++    return model, differences[model]
++
++
++def unsupported(vllm_config: VllmConfig, *, default: bool = False) -> list[str]:
++    """What this deployment lacks for the specialized decode; empty if it can run.
++    `default`: to run it unasked, which takes what it was measured with."""
++    parallel = vllm_config.parallel_config
++    spec = vllm_config.speculative_config
++    cache = vllm_config.cache_config
++    compilation = vllm_config.compilation_config
++    cudagraph_mode = compilation.cudagraph_mode
++    model, differences = _model(vllm_config.model_config.hf_text_config)
++    draft_config = spec.draft_model_config if spec is not None else None
++    gpus = (100,) if default else (100, 103)
++    requirements = {
++        f"an {' or '.join(f'SM{sm}' for sm in gpus)} GPU": (
++            current_platform.is_cuda()
++            and any(current_platform.is_device_capability(sm) for sm in gpus)
++        ),
++        "no FlashInfer autotuning": not (
++            default and vllm_config.kernel_config.enable_flashinfer_autotune
++        ),
++        "CuTe DSL": has_cutedsl(),
++        f"the NemoChonk {model} geometry ({', '.join(differences)})": not differences,
++        f"tensor parallel size {TP_SIZE[model]} for {model}": (
++            parallel.tensor_parallel_size == TP_SIZE[model]
++        ),
++        "the custom all-reduce (no --disable-custom-all-reduce)": (
++            parallel.tensor_parallel_size == 1 or not parallel.disable_custom_all_reduce
++        ),
++        "no other parallelism, EPLB or micro-batching": (
++            parallel.pipeline_parallel_size == 1
++            and parallel.data_parallel_size == 1
++            and parallel.decode_context_parallel_size == 1
++            and parallel.prefill_context_parallel_size == 1
++            and not parallel.enable_expert_parallel
++            and not parallel.enable_eplb
++            and not parallel.use_ubatching
++        ),
++        f"a one-layer MoE MTP with num_speculative_tokens={NUM_SPECULATIVE_TOKENS}, no "
++        "adaptive verification, early exit or a dynamic schedule": (
++            spec is not None
++            and spec.method == "mtp"
++            and spec.num_speculative_tokens == NUM_SPECULATIVE_TOKENS
++            and not spec.enable_adaptive_verification
++            and not spec.draft_early_exit
++            and not spec.uses_dynamic_speculative_decoding()
++            and draft_config is not None
++            and getattr(draft_config.hf_text_config, "ffn_layer_types", None) == ["moe"]
++        ),
++        f"BF16 with the {model} checkpoint's quantization": (
++            vllm_config.model_config.dtype == torch.bfloat16
++            and vllm_config.model_config.quantization == "mistral5"
++            and getattr(vllm_config.quant_config, "mxfp8_linears", None)
++            == (model == "nano")
++        ),
++        "an fp8_ds_mla KV cache in every layer": (
++            cache.cache_dtype == "fp8_ds_mla" and not cache.kv_cache_dtype_skip_layers
++        ),
++        "FULL CUDA graphs for decode batches only (FULL_AND_PIECEWISE or "
++        "FULL_DECODE_ONLY)": cudagraph_mode
++        in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY)
++        # `vllm bench forward` captures its own graphs.
++        or (cudagraph_mode == CUDAGraphMode.NONE and not default),
++        "no torch.compile": compilation.mode == CompilationMode.NONE,
++        "no sleep mode, weight updates, LoRA, KV transfer or batch invariance": (
++            not vllm_config.model_config.enable_sleep_mode
++            and vllm_config.weight_transfer_config is None
++            and vllm_config.lora_config is None
++            and vllm_config.kv_transfer_config is None
++            and not envs.VLLM_BATCH_INVARIANT
++        ),
++        # A peer would read weights where they were before `Stage.prepare` moved them.
++        "no ModelExpress": vllm_config.load_config.load_format != "modelexpress",
++    }
++    return [need for need, ok in requirements.items() if not ok]
++
++
++def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
++    """The settings, or None for the stock decode."""
++    extra = vllm_config.additional_config
++    extra = extra if isinstance(extra, dict) else {}
++    backend = extra.get("decode_backend", "auto")
++    if backend not in ("auto", "stock", "latency_specialized"):
++        raise ValueError(
++            "Supported decode_backend values are auto/stock/latency_specialized"
++        )
++    if backend == "stock":
++        return None
++    policy = extra.get("policy", {})
++    if not isinstance(policy, dict):
++        raise ValueError(f"The specialized decode policy {policy!r} is not a dict")
++    default = backend == "auto" and not policy
++    if missing := unsupported(vllm_config, default=default):
++        needs = f"The Mistral 5 specialized decode needs {'; '.join(missing)}."
++        if not default:
++            raise ValueError(needs)
++        logger.info_once("Running the stock decode. %s", needs)
++        return None
++
++    model, _ = _model(vllm_config.model_config.hf_text_config)
++    q = vllm_config.uniform_decode_query_len
++    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
++    compilation = vllm_config.compilation_config
++    if compilation.cudagraph_mode == CUDAGraphMode.NONE:
++        requests = decode_cudagraph_capture_grid(min(max_num_seqs, MAX_REQUESTS))
++    else:
++        shapes = decode_cudagraph_capture_shapes(
++            compilation.decode_cudagraph_capture_request_sizes or (),
++            {q: max_num_seqs},
++            decode_cudagraph_capture_max_tokens(compilation),
++        )
++        requests = [n for n, _ in shapes if n <= MAX_REQUESTS]
++    if compilation.cudagraph_mode == CUDAGraphMode.NONE or not requests:
++        logger.warning_once(
++            "Specialized decode runs in CUDA graphs of up to %d requests, but the "
++            "engine captures none here: it serves every step with the stock decode.",
++            MAX_REQUESTS,
++        )
++    return DecodeConfig(
++        model=model,
++        tp_size=vllm_config.parallel_config.tensor_parallel_size,
++        q=q,
++        requests=tuple(requests),
++        policy=Policy(policy, DEFAULT[model]),
++    )
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..42ccabdb4f553cb10d7361b2b8876a2dac7aa441
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The sparse MQA stage with its DSA indexer."""
++
++from typing import Any
++
++import torch
++
++from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
++    FlashInferCutedslMxfp8LinearKernel,
++)
++
++from . import stages
++from .attention_front import GROUP, MAX_ROWS, AttentionFront, Weight
++from .stock import unreduced
++
++
++class FusedAttention(stages.AttentionStage):
++    """One launch for all projections and cache writes, then the stock selection,
++    sparse MQA and o_proj."""
++
++    @classmethod
++    def unsupported(cls, modules):
++        if not all(
++            attn.indexer is not None
++            and attn.indexer.use_fused_fp8
++            and attn.attn.impl.is_fp8
++            for attn in modules
++        ):
++            return "a DSA indexer in every layer, with fp8 caches"
++        linears = [
++            linear for attn in modules for linear in (attn.qkv_proj, attn.indexer.wq_b)
++        ]
++        # `Weight.of` reads the layout of these.
++        if not (
++            all(linear.weight.dtype == torch.bfloat16 for linear in linears)
++            or all(
++                isinstance(
++                    getattr(linear.quant_method, "kernel", None),
++                    FlashInferCutedslMxfp8LinearKernel,
++                )
++                for linear in linears
++            )
++        ):
++            return "BF16 linears or the flashinfer_cutedsl linear_backend for MXFP8"
++        return None
++
++    def supports(self, rows: int) -> bool:
++        return rows <= MAX_ROWS
++
++    def prepare(self, rows) -> None:
++        for attn in self.modules:
++            # A submodule, so that a weight reload also refreshes its scales.
++            attn.specialized_front = _front(attn)
++        self.modules[0].specialized_front.prepare()
++        indexer = self.modules[0].indexer
++        # The padded heads stay zero.
++        shape = (max(rows), indexer.n_heads_padded)
++        device = indexer.topk_indices_buffer.device
++        self.index_q = torch.zeros(
++            *shape, GROUP, dtype=torch.float8_e4m3fn, device=device
++        )
++        self.index_weights = torch.zeros(shape, dtype=torch.bfloat16, device=device)
++
++    def __call__(self, step, attn, read):
++        layer, index = attn.attn, attn.indexer
++        cache = index.k_cache
++        metadata = step.metadata[layer.layer_name]
++        x = read.normed
++        rows = x.shape[0]
++        query = x.new_empty(rows, attn.num_heads, attn.head_dim)
++        index_q, index_weights = self.index_q[:rows], self.index_weights[:rows]
++        attn.specialized_front(
++            x, metadata.slot_mapping, query, layer.kv_cache[:, 0],
++            step.metadata[cache.prefix].slot_mapping, index_q, index_weights,
++            cache.kv_cache, index.topk_indices_buffer[:rows],
++        )  # fmt: skip
++        index.indexer_op(x, index_q, None, index_weights)
++        output = torch.empty_like(query)
++        layer.impl.forward(layer, query, None, None, layer.kv_cache, metadata, output)
++        with unreduced(attn.o_proj):
++            return attn.o_proj(output.flatten(1))[0]
++
++
++def _front(attn: Any) -> AttentionFront:
++    indexer = attn.indexer
++    q_norm, k_norm = indexer.q_input_norm, indexer.k_norm
++    return AttentionFront(
++        Weight.of(attn.qkv_proj),
++        Weight.of(indexer.wq_b),
++        indexer.wk_weights_proj.weight.data,
++        (q_norm.weight.data, q_norm.bias.data, q_norm.eps),
++        (k_norm.weight.data, k_norm.bias.data, k_norm.eps),
++        padded_heads=indexer.n_heads_padded,
++        weight_scale=indexer.weights_scale,
++        q_floor=indexer.q_amax_floor,
++        k_floor=indexer.k_amax_floor,
++        kv_floor=attn.attn.impl.fp8_kv_cache_scale_floor,
++    )
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention_front.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention_front.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e247832f43c4b7f59e39d3585e3060b3636cdaa
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention_front.py
+@@ -0,0 +1,758 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""All projections of a sparse MQA layer for a few decode rows, with their input
++quantization and what follows them, in one launch.
++
++`out = x @ W.T` for row-major weights: MXFP8 with block-32 scales, or BF16. Output
++columns come in groups of 128. Group `g`'s K is split over `split` CTAs, and two
++groups form a cluster. Before the PDL wait, so that the HBM read overlaps the previous
++kernel, a CTA loads its [128, K / split] MXFP8 weights into registers; of BF16 weights,
++twice the bytes, it loads one half and prefetches the other into L2. After the wait it
++copies its own K slice of `x` to shared memory, quantized for MXFP8, multiplies on
++mma.sync (32 bytes of a weight row each) and leaves FP32 partial sums in shared memory.
++CTA `t % split` of the group adds the partials of row `t` over DSMEM in K order,
++rounds to BF16 as the stock GEMMs do, and runs the group's epilogue on all 128 columns.
++
++The epilogues compute everything the layer derives from its normed input:
++
++- q (BF16), and k and v as FP8 rows of the paged KV cache (`write_fp8_rows`);
++- the indexer query, whose input takes the LayerNorm first, in FP8, and the head
++  weights times the query scale;
++- the indexer key: a BF16 projection in its own cluster, LayerNorm, FP8 and the
++  paged index cache write.
++
++It also clears the rows' top-k indices to -1, as the selection after it expects.
++
++The stock kernels' FP32 sums differ from these only in summation order. The row
++count is a runtime argument.
++"""
++
++from functools import cache
++
++import cuda.bindings.driver as cuda
++import cutlass
++import cutlass.cute as cute
++import torch
++from cutlass import Float32, Int32, Int64, Uint32
++from cutlass.cute.runtime import make_fake_stream
++from torch import nn
++
++from vllm.model_executor.utils import refill_derived
++from vllm.models.glm5next.nvidia.specialized_decode.cutedsl.host import stream
++from vllm.models.glm5next.nvidia.specialized_decode.cutedsl.primitives import (
++    asm,
++    bf16x2,
++    bits_float,
++    float_bits,
++    fma_bf16,
++    load_words,
++    mma,
++    pack_fp8,
++    store_words,
++    unpack_bf16,
++)
++
++GROUP = 128  # output columns of a group
++BLOCK = 32  # K of one MXFP8 scale
++WARPS = 16
++THREADS = 32 * WARPS
++TILES = GROUP // 16  # m16 tiles of a group; each has two warps, one per K half
++HALVES = WARPS // TILES
++CHUNK = 512  # K a warp quantizes at once: 16 values a lane
++FP8_MAX = 448.0
++KV_ROW_BYTES = 528
++KEY_DIM = 128
++MAX_ROWS = 32  # the stock kernels are as fast or faster for more
++
++
++@asm()
++def _shared_f32(address, count=1, *, cluster=False):
++    names = ",".join(f"${i}" for i in range(count))
++    vector = f".v{count}" if count > 1 else ""
++    registers = f"{{{names}}}" if count > 1 else names
++    space = "shared::cluster" if cluster else "shared"
++    code = f"ld.{space}{vector}.f32 {registers},[${count}];"
++    return code, ",".join(["=f"] * count + ["r"]), (Uint32(address),), (
++        Float32,
++    ) * count  # fmt: skip
++
++
++@asm(Uint32, pure=True)
++def _peer(address, rank):
++    code = "mapa.shared::cluster.u32 $0,$1,$2;"
++    return code, "=r,r,r", (Uint32(address), Uint32(rank))
++
++
++@asm()
++def _store_shared_f32(address, value):
++    return "st.shared.f32 [$0],$1;", "r,f,~{memory}", (Uint32(address), value)
++
++
++@asm(Uint32)
++def _load_u8(address):
++    return "ld.global.u8 $0,[$1];", "=r,l", (Int64(address),)
++
++
++@asm(Int64)
++def _load_s64(address):
++    return "ld.global.s64 $0,[$1];", "=l,l", (Int64(address),)
++
++
++@asm()
++def _weight_words(address, count):
++    """Static weights: streamed through L2, read before the PDL wait."""
++    vector, names = f".v{count}", ",".join(f"${i}" for i in range(count))
++    vector, names = (vector, f"{{{names}}}") if count > 1 else ("", names)
++    code = "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol,1.0; "
++    code += "ld.global.L1::no_allocate.L2::cache_hint.L2::256B"
++    code += f"{vector}.b32 {names},[${count}],pol; }}"
++    return code, ",".join(["=r"] * count + ["l"]), (Int64(address),), (Uint32,) * count
++
++
++@asm()
++def _prefetch(address):
++    return "prefetch.global.L2::evict_last [$0];", "l,~{memory}", (Int64(address),)
++
++
++@asm()
++def _store_bf16(address, value):
++    """The upper half of an FP32 that holds a BF16 value."""
++    code = "{ .reg .b16 l,h; mov.b32 {l,h},$1; st.global.b16 [$0],h; }"
++    return code, "l,f,~{memory}", (Int64(address), value)
++
++
++@asm(Uint32, pure=True)
++def _max_abs(value):
++    """The warp's largest |value|, as FP32 bits."""
++    code = "{ .reg .b32 a; and.b32 a,$1,0x7fffffff; "
++    code += "redux.sync.max.u32 $0,a,0xffffffff; }"
++    return code, "=r,r", (float_bits(value),)
++
++
++@asm(Float32, pure=True)
++def _round_bf16(value):
++    code = "{ .reg .b16 h,z; mov.b16 z,0; cvt.rn.bf16.f32 h,$1; mov.b32 $0,{z,h}; }"
++    return code, "=f,f", (value,)
++
++
++@asm(Float32, pure=True)
++def _rsqrt(value):
++    return "rsqrt.approx.f32 $0,$1;", "=f,f", (value,)
++
++
++@cute.jit
++def _pow2_scale(amax: Float32, floor: Float32):
++    """(scale, inverse) of `amax / 448` rounded up to a power of two, as the
++    stock indexer and KV cache writers compute them."""
++    scale = cute.arch.fmax(amax, floor) * Float32(1.0 / FP8_MAX)
++    bits = (Uint32(float_bits(scale)) + Uint32(0x7FFFFF)) & Uint32(0x7F800000)
++    inverse = Float32(0.0)
++    if bits != 0:
++        inverse = bits_float(Uint32(254 << 23) - bits)
++    return bits_float(bits), inverse
++
++
++@cute.jit
++def _mx_scale(amax: Float32):
++    """(scale, inverse) of an MXFP8 block: FlashInfer's exponent rule."""
++    bits = Uint32(float_bits(amax))
++    e = Int32(bits >> 23)
++    exponent = Int32(0)
++    if e != 0:
++        exponent = min(max(e - 8 + Int32(bits & 8388607 > 6291456), 0), 254)
++    inverse = Float32(0.0)
++    if exponent != 0:
++        inverse = bits_float(Uint32(254 - exponent) << 23)
++    return bits_float(Uint32(exponent) << 23), inverse
++
++
++@cute.jit
++def _clamp(value: Float32):
++    return cute.arch.fmax(cute.arch.fmin(value, Float32(FP8_MAX)), Float32(-FP8_MAX))
++
++
++def _pack4(values, inverse):
++    return pack_fp8(tuple(_clamp(v * inverse) for v in values))
++
++
++def _warp_sum(value):
++    for shift in range(5):
++        value = value + cute.arch.shuffle_sync_bfly(value, 1 << shift)
++    return value
++
++
++class _AttentionFront:
++    """See the module docstring. `groups`: the (q, indexer head) group counts."""
++
++    def __init__(self, k: int, split: int, groups: tuple[int, int], mx: bool):
++        self.k, self.split, self.groups, self.mx = k, split, groups, mx
++        self.cluster = 2 * split
++        self.slice = k // split
++        self.width = 1 if mx else 2  # bytes of a weight and of an activation
++        # A warp holds the weights of `window` bytes of K at a time. The BF16 indexer
++        # key has half the K a CTA: always one window.
++        self.window = self.slice // HALVES
++        self.steps = self.window // 32
++        self.load = 2 if mx else 4  # weight words a lane loads at once
++        assert self.window % (16 * self.load) == 0
++        assert k % split == 0 and k % CHUNK == 0
++        self.scale_words = (self.steps + 3) // 4  # of one weight row
++        self.xq_row = self.slice * self.width
++        self.stats = k // CHUNK  # LayerNorm partials of a row
++        self.smem = MAX_ROWS * (self.xq_row + HALVES * GROUP * 4)
++        # LayerNorm partials, and the head weight's partial a warp and a CTA.
++        self.smem += MAX_ROWS * (self.stats * 8 + (WARPS + 1) * 4)
++        if mx:
++            self.blocks = self.slice // BLOCK
++            self.smem += MAX_ROWS * self.blocks * 4
++
++    @cute.jit
++    def __call__(
++        self, args, clusters: Int32, st: cuda.CUstream,
++    ):  # fmt: skip
++        self.kernel(args, clusters).launch(
++            grid=(clusters * self.cluster, 1, 1), block=(THREADS, 1, 1),
++            cluster=(self.cluster, 1, 1), smem=self.smem + 256, stream=st,
++            use_pdl=True,
++        )  # fmt: skip
++
++    @cute.kernel
++    def kernel(self, args, clusters: Int32):
++        a = dict(zip(ARGS, args))
++        rows = a["rows"]
++        smem = cutlass.memory.SmemAllocator()
++        array = lambda n: Uint32(
++            smem.allocate_array(Uint32, n, byte_alignment=16).toint()
++        )
++        xq = array(MAX_ROWS * self.xq_row // 4)
++        partial = array(HALVES * MAX_ROWS * GROUP)
++        stats = array(MAX_ROWS * self.stats * 2)
++        head_sum = array((WARPS + 1) * MAX_ROWS)
++        x_scale = Uint32(0)
++        if cutlass.const_expr(self.mx):
++            x_scale = array(MAX_ROWS * self.blocks)
++
++        tid, _, _ = cute.arch.thread_idx()
++        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
++        lane = cute.arch.lane_idx()
++        cta, _, _ = cute.arch.block_idx()
++        rank = cta % self.cluster
++        group = cta // self.cluster * 2 + rank // self.split
++        piece = rank % self.split
++        tile, half = warp // HALVES, warp % HALVES
++        g, q = lane // 4, lane % 4
++        weights = cute.make_rmem_tensor(cute.make_layout((self.steps * 4,)), Uint32)
++        w_scale = cute.make_rmem_tensor(
++            cute.make_layout((2 * self.scale_words,)), Uint32
++        )
++        w_scale.fill(0)
++        head_words: cutlass.Constexpr = -(-self.slice // (2 * THREADS))
++        head_weight = cute.make_rmem_tensor(cute.make_layout((head_words,)), Uint32)
++        head_weight.fill(0)
++        nq, heads = self.groups
++        is_key = Int32(cta // self.cluster == clusters - 1)
++        head = group - (nq + 4)
++        is_query = Int32((is_key == 0) & (head >= 0))
++        base, first_row = a["w"], Int64(group) * GROUP
++        k0, stride = Int64(piece * self.xq_row), Int64(self.k * self.width)
++        if is_query != 0:
++            base, first_row = a["wq"], Int64(head) * GROUP
++        if is_key != 0:
++            base, first_row = a["wk"], Int64(0)
++            k0, stride = Int64(rank * self.slice), Int64(self.k * 2)
++        row = first_row + tile * 16 + g
++        source = base + row * stride + k0 + half * self.half_bytes(is_key)
++        self.load_weights(weights, source + q * self.load * 4, stride)
++        if cutlass.const_expr(self.mx):
++            if is_key == 0:
++                scales = a["ws"]
++                if is_query != 0:
++                    scales = a["wq_scale"]
++                for h in cutlass.range_constexpr(2):
++                    at = (row + h * 8) * self.cluster + piece * HALVES + half
++                    for i in cutlass.range_constexpr(self.scale_words):
++                        w_scale[h * self.scale_words + i] = load_words(
++                            scales + (at * self.scale_words + i) * 4, count=1
++                        )[0]
++        elif is_key == 0:
++            for h in cutlass.range_constexpr(2):
++                lines: cutlass.Constexpr = -(-self.window // 128)
++                for i in cutlass.range_constexpr(lines):
++                    if i % 4 == q:
++                        _prefetch(source + h * 8 * stride + self.window + i * 128)
++        if is_query != 0:
++            at = Int64(GROUP + head) * self.k + piece * self.slice
++            for i in cutlass.range_constexpr(head_words):
++                k = (i * THREADS + tid) * 2
++                if k < self.slice:
++                    head_weight[i] = _weight_words(a["wk"] + (at + k) * 2, 1)[0]
++
++        cute.arch.cluster_arrive_relaxed()
++        cute.arch.griddepcontrol_wait()
++        cute.arch.griddepcontrol_launch_dependents()
++
++        if is_query != 0:
++            for t in cutlass.range(head * self.split + piece, rows, heads * self.split):
++                row = a["topk"] + Int64(t) * a["topk_stride"]
++                for i in cutlass.range(tid, a["topk_tokens"] // 4, THREADS):
++                    store_words(row + i * 16, (Uint32(0xFFFFFFFF),) * 4)
++            self.row_stats(a["x"], stats, rows, warp, lane)
++            self.head_dot(
++                a["x"] + Int64(piece * self.slice) * 2, head_weight,
++                head_sum, rows, tid, warp, lane,
++            )  # fmt: skip
++            cute.arch.sync_threads()
++        if (is_key == 0) & (Int32(self.mx) | is_query):
++            self.quantize(a, xq, x_scale, stats, is_query, piece, rows, warp, lane)
++        else:
++            at, chunks = a["x"] + Int64(piece * self.slice) * 2, self.slice // 8
++            if is_key != 0:
++                at, chunks = a["x"] + Int64(rank * self.slice), self.slice // 16
++            for i in cutlass.range(tid, rows * chunks, THREADS):
++                t, c = i // chunks, i % chunks
++                got = load_words(
++                    at + Int64(t) * self.k * 2 + c * 16, count=4, mutable=True
++                )
++                store_words(xq + t * self.xq_row + c * 16, got, shared=True)
++        if (is_query != 0) & (tid < rows):
++            total = Float32(0.0)
++            for w in cutlass.range_constexpr(WARPS):
++                total = total + _shared_f32(head_sum + (w * MAX_ROWS + tid) * 4)[0]
++            _store_shared_f32(head_sum + (WARPS * MAX_ROWS + tid) * 4, total)
++        cute.arch.sync_threads()
++
++        tiles = (rows + 7) // 8
++        xq = xq + half * self.half_bytes(is_key) + q * self.load * 4
++        for n in cutlass.range(tiles):
++            if is_key == 0:
++                self.multiply(
++                    weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q,
++                    self.mx,
++                )  # fmt: skip
++            else:
++                self.multiply(
++                    weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q,
++                    False,
++                )  # fmt: skip
++        if (is_key == 0) & Int32(not self.mx):
++            self.load_weights(weights, source + self.window + q * self.load * 4, stride)
++            for n in cutlass.range(tiles):
++                self.multiply(
++                    weights, w_scale, xq + self.window, x_scale, partial, rows, n,
++                    tile, half, g, q, False, add=True,
++                )  # fmt: skip
++        cute.arch.cluster_wait()  # every peer has started: its DSMEM is mapped
++        cute.arch.cluster_arrive()
++        cute.arch.cluster_wait()  # and every partial is complete
++
++        if is_key == 0:
++            first = rank - piece
++            owned = (rows - piece + self.split - 1) // self.split
++            for j in cutlass.range(warp, owned, WARPS):
++                t = piece + j * self.split
++                values = self.collect(partial, first, self.split, t, lane)
++                self.epilogue(
++                    a, values, group, t, lane, head, is_query, head_sum, first
++                )
++        else:
++            owned = (rows - rank + self.cluster - 1) // self.cluster
++            for j in cutlass.range(warp, owned, WARPS):
++                t = rank + j * self.cluster
++                values = self.collect(partial, Int32(0), self.cluster, t, lane)
++                self.store_key(a, values, t, lane)
++        # Keep this CTA's partials alive until the cluster has read them.
++        cute.arch.cluster_arrive()
++        cute.arch.cluster_wait()
++
++    def half_bytes(self, is_key):
++        """Bytes of a CTA's K slice that a warp multiplies."""
++        if self.mx:
++            return self.window
++        return Int32(self.window) * (2 - is_key)
++
++    def load_weights(self, weights, source, stride):
++        """One window. The four lanes of a row split every `16 * load` bytes, and read
++        the activations in the same K order."""
++        for h in range(2):
++            for i in range(0, self.steps * 2, self.load):
++                got = _weight_words(source + h * 8 * stride + i * 16, self.load)
++                for j in range(self.load):
++                    weights[(i + j) * 2 + h] = got[j]
++
++    @cute.jit
++    def row_stats(self, x, stats, rows, warp, lane):
++        """(sum, sum of squares) of every 512 values of each row."""
++        for i in cutlass.range(warp, rows * self.stats, WARPS):
++            values = self.load16(x + (Int64(i) * CHUNK + lane * 16) * 2)
++            total = Float32(0.0)
++            squares = Float32(0.0)
++            for v in values:
++                total = total + v
++                squares = squares + v * v
++            total, squares = _warp_sum(total), _warp_sum(squares)
++            if lane == 0:
++                _store_shared_f32(stats + i * 8, total)
++                _store_shared_f32(stats + i * 8 + 4, squares)
++
++    @cute.jit
++    def head_dot(self, x, weight, head_sum, rows, tid, warp, lane):
++        """The head-weight row's product with this CTA's K slice, a partial a warp."""
++        words: cutlass.Constexpr = -(-self.slice // (2 * THREADS))
++        for t in cutlass.range(rows):
++            total = Float32(0.0)
++            for i in cutlass.range_constexpr(words):
++                k = min((i * THREADS + tid) * 2, self.slice - 2)
++                word = load_words(
++                    x + (Int64(t) * self.k + k) * 2, count=1, mutable=True
++                )[0]
++                total = fma_bf16(weight[i], word, total)
++                total = fma_bf16(weight[i], word, total, high=True)
++            total = _warp_sum(total)
++            if lane == 0:
++                _store_shared_f32(head_sum + (warp * MAX_ROWS + t) * 4, total)
++
++    def load16(self, address):
++        words = load_words(address, count=4, mutable=True)
++        words += load_words(address + 16, count=4, mutable=True)
++        return [v for word in words for v in unpack_bf16(word)]
++
++    @cute.jit
++    def quantize(self, a, xq, x_scale, stats, is_query, piece, rows, warp, lane):
++        """This CTA's K slice of every row (of its LayerNorm for the indexer query),
++        in MXFP8 for such weights: a lane pair quantizes one block."""
++        chunks: cutlass.Constexpr = (self.slice + CHUNK - 1) // CHUNK
++        for i in cutlass.range(warp, rows * chunks, WARPS):
++            t = i // chunks
++            k = i % chunks * CHUNK + lane * 16
++            # Lanes past the slice repeat its last values, and store nothing.
++            inside = Int32(k < self.slice)
++            pos = piece * self.slice + min(k, self.slice - 16)
++            loaded = self.load16(a["x"] + (Int64(t) * self.k + pos) * 2)
++            values = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
++            for v in cutlass.range_constexpr(16):
++                values[v] = loaded[v]
++            if is_query != 0:
++                total = Float32(0.0)
++                squares = Float32(0.0)
++                for c in cutlass.range_constexpr(self.stats):
++                    pair = _shared_f32(stats + (t * self.stats + c) * 8, 2)
++                    total = total + pair[0]
++                    squares = squares + pair[1]
++                mean = total / Float32(self.k)
++                var = squares / Float32(self.k) - mean * mean
++                rstd = _rsqrt(var + a["q_eps"])
++                gamma = self.load16(a["q_gamma"] + Int64(pos) * 2)
++                beta = self.load16(a["q_beta"] + Int64(pos) * 2)
++                for v in cutlass.range_constexpr(16):
++                    values[v] = _round_bf16(
++                        (values[v] - mean) * rstd * gamma[v] + beta[v]
++                    )
++            at = xq + (t * self.slice + k) * self.width
++            if cutlass.const_expr(self.mx):
++                amax = Float32(0.0)
++                for v in cutlass.range_constexpr(16):
++                    amax = cute.arch.fmax(amax, abs(values[v]))
++                amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                scale, inverse = _mx_scale(amax)
++                words = tuple(
++                    _pack4([values[4 * w + v] for v in range(4)], inverse)
++                    for w in range(4)
++                )
++                if inside != 0:
++                    store_words(at, words, shared=True)
++                    if lane % 2 == 0:
++                        _store_shared_f32(
++                            x_scale + (t * self.blocks + k // BLOCK) * 4, scale
++                        )
++            elif inside != 0:
++                words = tuple(
++                    bf16x2(values[2 * w], values[2 * w + 1]) for w in range(8)
++                )
++                store_words(at, words[:4], shared=True)
++                store_words(at + 16, words[4:], shared=True)
++
++    def multiply(
++        self, weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q, mx,
++        add=False,
++    ):  # fmt: skip
++        """Row tile `tile` x one window of K against activation rows 8n .. 8n + 7."""
++        column = cutlass.min(n * 8 + g, rows - 1)
++        source = xq + column * self.xq_row
++        if mx:
++            pair = [cutlass.min(n * 8 + 2 * q + c, rows - 1) for c in range(2)]
++            scales = [
++                x_scale + (pair[c] * self.blocks + half * self.steps) * 4
++                for c in range(2)
++            ]
++        total = (Float32(0.0),) * 4
++        for step in range(self.steps):
++            i = step * 2 % self.load
++            if i == 0:
++                words = load_words(source + step * 32, count=self.load, shared=True)
++            b = words[i : i + 2]
++            a = tuple(weights[step * 4 + i] for i in range(4))
++            if not mx:
++                total = mma(a, b, total, bf16=True)
++                continue
++            acc = mma(a, b, (Float32(0.0),) * 4, fp8=True)
++            xs = [_shared_f32(scales[c] + step * 4)[0] for c in range(2)]
++            products = []
++            for h in range(2):
++                word = w_scale[h * self.scale_words + step // 4]
++                exponent = (word >> (step % 4 * 8)) & 0xFF
++                products += [bits_float(exponent << 23) * xs[c] for c in range(2)]
++            total = tuple(t + v * p for t, v, p in zip(total, acc, products))
++        self.store_partial(partial, total, n, tile, half, g, q, add)
++
++    def store_partial(self, partial, total, n, tile, half, g, q, add):
++        """FP32, `partial[half, row, column]`; `add`: to what is there."""
++        for h in range(2):
++            for c in range(2):
++                t = n * 8 + 2 * q + c
++                at = (half * MAX_ROWS + t) * GROUP + tile * 16 + h * 8 + g
++                value = total[h * 2 + c]
++                if add:
++                    value = value + _shared_f32(partial + at * 4)[0]
++                _store_shared_f32(partial + at * 4, value)
++
++    def collect(self, partial, first, pieces, t, lane):
++        """The lane's four columns of row `t`, summed over the K pieces."""
++        total = None
++        for piece in range(pieces):
++            for half in range(HALVES):
++                at = ((half * MAX_ROWS + t) * GROUP + lane * 4) * 4
++                got = _shared_f32(_peer(partial + at, first + piece), 4, cluster=True)
++                total = got if total is None else [x + y for x, y in zip(total, got)]
++        return total
++
++    @cute.jit
++    def epilogue(self, a, values, group, t, lane, head, is_query, head_sum, first):
++        words = (bf16x2(values[0], values[1]), bf16x2(values[2], values[3]))
++        column = group * GROUP + lane * 4
++        nq, _ = self.groups
++        if group < nq:
++            at = Int64(t) * nq * GROUP + column
++            store_words(a["q"] + at * 2, words)
++        else:
++            rounded = [_round_bf16(v) for v in values]
++            amax = Float32(0.0)
++            for v in rounded:
++                amax = cute.arch.fmax(amax, abs(v))
++            amax = bits_float(_max_abs(amax))
++            if is_query == 0:
++                slot = _load_s64(a["slots"] + Int64(t) * 8)
++                if slot >= 0:
++                    part = group - nq
++                    scale, inverse = _pow2_scale(amax, a["kv_floor"])
++                    page = Int64(a["kv_page"])
++                    row = a["kv"] + slot // page * a["kv_stride"]
++                    row = row + slot % page * KV_ROW_BYTES
++                    store_words(
++                        row + part * GROUP + lane * 4,
++                        (_pack4(rounded, inverse),),
++                    )
++                    if lane == 0:
++                        store_words(
++                            row + 4 * GROUP + part * 4,
++                            (float_bits(scale),),
++                        )
++            else:
++                scale, inverse = _pow2_scale(amax, a["q_floor"])
++                padded = a["padded_heads"]
++                index = Int64(t) * padded + head
++                store_words(
++                    a["iq"] + index * GROUP + lane * 4,
++                    (_pack4(rounded, inverse),),
++                )
++                if lane == 0:
++                    weight = Float32(0.0)
++                    for piece in cutlass.range_constexpr(self.split):
++                        at = head_sum + (WARPS * MAX_ROWS + t) * 4
++                        weight = (
++                            weight
++                            + _shared_f32(_peer(at, first + piece), cluster=True)[0]
++                        )
++                    weight = _round_bf16(weight) * scale * a["weight_scale"]
++                    _store_bf16(a["iw"] + index * 2, _round_bf16(weight))
++
++    @cute.jit
++    def store_key(self, a, values, t, lane):
++        """LayerNorm, FP8 and the paged index cache write of row `t`'s key."""
++        x = [_round_bf16(v) for v in values]
++        slot = _load_s64(a["index_slots"] + Int64(t) * 8)
++        if slot >= 0:
++            mean = _warp_sum(x[0] + x[1] + x[2] + x[3]) * Float32(1.0 / KEY_DIM)
++            d = [v - mean for v in x]
++            var = _warp_sum(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3])
++            rstd = _rsqrt(var * Float32(1.0 / KEY_DIM) + a["k_eps"])
++            at = Int64(lane) * 8
++            gamma = load_words(a["k_gamma"] + at, count=2)
++            beta = load_words(a["k_beta"] + at, count=2)
++            gamma = [v for word in gamma for v in unpack_bf16(word)]
++            beta = [v for word in beta for v in unpack_bf16(word)]
++            y = [_round_bf16(d[i] * rstd * gamma[i] + beta[i]) for i in range(4)]
++            amax = Float32(0.0)
++            for v in y:
++                amax = cute.arch.fmax(amax, abs(v))
++            scale, inverse = _pow2_scale(bits_float(_max_abs(amax)), a["k_floor"])
++            page = Int64(a["ik_page"])
++            block = a["ik"] + slot // page * a["ik_stride"]
++            offset = slot % page
++            store_words(
++                block + offset * KEY_DIM + lane * 4,
++                (_pack4(y, inverse),),
++            )
++            if lane == 0:
++                # Four UE8M0 copies of the scale (`pack_ue8m0_x4`).
++                exponent = Uint32(float_bits(scale)) >> 23
++                store_words(
++                    block + page * KEY_DIM + offset * 4,
++                    (exponent * Uint32(0x01010101),),
++                )
++
++
++ARGS = (
++    "rows", "x", "w", "ws", "wq", "wq_scale", "wk", "q_gamma", "q_beta", "q_eps",
++    "k_gamma", "k_beta", "k_eps", "q_floor", "k_floor", "kv_floor", "weight_scale",
++    "padded_heads", "slots", "q", "kv", "kv_stride", "kv_page", "index_slots", "iq",
++    "iw", "ik", "ik_stride", "ik_page", "topk", "topk_stride", "topk_tokens",
++)  # fmt: skip
++_FLOATS = {"q_eps", "k_eps", "q_floor", "k_floor", "kv_floor", "weight_scale"}
++_INTS = {"rows", "padded_heads", "kv_page", "ik_page", "topk_tokens"}
++
++
++def _arguments(values):
++    kind = lambda n: Float32 if n in _FLOATS else Int32 if n in _INTS else Int64
++    return tuple(
++        kind(n)(v.data_ptr() if isinstance(v, torch.Tensor) else v)
++        for n, v in ((n, values[n]) for n in ARGS)
++    )
++
++
++@cache
++def _compiled(device: int, k: int, split: int, groups: tuple[int, int], mx: bool):
++    """One kernel for every row count up to `MAX_ROWS`."""
++    fake = _arguments(dict.fromkeys(ARGS, 1))
++    with torch.accelerator.device_index(device):
++        return cute.compile(
++            _AttentionFront(k, split, groups, mx), fake, Int32(1), make_fake_stream()
++        )
++
++
++def choose_split(k: int) -> int:
++    """CTAs a group: slices whose MXFP8 weights fit the registers."""
++    return next(s for s in (1, 2, 3, 4) if k % s == 0 and k // s <= 1408)
++
++
++def group_scales(scale: torch.Tensor, split: int) -> torch.Tensor:
++    """[rows, K / 32] UE8M0 weight scales as [rows, 2 split, words] with every
++    K half's bytes padded to whole words."""
++    rows, blocks = scale.shape
++    half = blocks // (split * HALVES)
++    out = scale.new_zeros(rows, split * HALVES, (half + 3) // 4 * 4)
++    out[..., :half] = scale.reshape(rows, split * HALVES, half)
++    return out.contiguous()
++
++
++def unswizzle_scale(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
++    """Inverse of `swizzle_mxfp8_scale`: [rows, K / 32]."""
++    tiles, k_tiles = (rows + 127) // 128, (k + 127) // 128
++    scale = scale.view(tiles, k_tiles, 32, 4, 4).transpose(1, 3)
++    return scale.reshape(tiles * 128, k_tiles * 4)[:rows, : k // BLOCK].contiguous()
++
++
++class Weight(nn.Module):
++    """Row-major weight [rows, K]: BF16, or MXFP8 with this module's scale layout. The
++    values stay the stock layer's; `scale` is its `swizzle_mxfp8_scale` layout."""
++
++    def __init__(self, weight: torch.Tensor, scale: torch.Tensor | None = None):
++        super().__init__()
++        self.mx = scale is not None
++        assert weight.dtype == (torch.float8_e4m3fn if self.mx else torch.bfloat16)
++        assert weight.is_contiguous() and weight.shape[0] % GROUP == 0
++        self.rows, self.k = weight.shape
++        self.split = choose_split(self.k)
++        self.weight = weight
++        self.stock_scale = scale
++        self.scale = 0
++        self.process_weights_after_loading()
++
++    @classmethod
++    def of(cls, linear: nn.Module) -> "Weight":
++        """The weight of a stock BF16 or `flashinfer_cutedsl` MXFP8 layer."""
++        weight = linear.weight.data
++        if weight.dtype == torch.bfloat16:
++            return cls(weight)
++        return cls(weight.t(), linear.weight_scale.data)
++
++    def process_weights_after_loading(self) -> None:
++        if self.mx:
++            scale = unswizzle_scale(self.stock_scale, self.rows, self.k)
++            refill_derived(self, "scale", group_scales(scale, self.split))
++
++
++class AttentionFront(nn.Module):
++    """The sparse MQA layer's projections, norms, quantization and cache writes.
++
++    `wk` is the BF16 [128 + heads, K] indexer key and head-weight projection;
++    norms are (weight, bias, eps)."""
++
++    def __init__(
++        self, qkv: Weight, wq_b: Weight, wk: torch.Tensor, q_norm, k_norm, *,
++        padded_heads: int, weight_scale: float, q_floor: float, k_floor: float,
++        kv_floor: float,
++    ):  # fmt: skip
++        super().__init__()
++        self.heads = wq_b.rows // GROUP
++        self.shape = (qkv.rows // GROUP - 4, self.heads)
++        assert (
++            qkv.k == wq_b.k == wk.shape[1]
++            and qkv.mx == wq_b.mx
++            and wk.shape[0] == GROUP + self.heads
++        )
++        assert wk.dtype == torch.bfloat16 and wk.is_contiguous()
++        self.qkv, self.wq_b = qkv, wq_b
++        self.static = dict(
++            w=qkv.weight, ws=qkv.scale, wq=wq_b.weight, wq_scale=wq_b.scale, wk=wk,
++            q_gamma=q_norm[0], q_beta=q_norm[1], q_eps=q_norm[2],
++            k_gamma=k_norm[0], k_beta=k_norm[1], k_eps=k_norm[2],
++            q_floor=q_floor, k_floor=k_floor, kv_floor=448.0 * kv_floor,
++            weight_scale=weight_scale, padded_heads=padded_heads,
++        )  # fmt: skip
++        self.clusters = (sum(self.shape) + 4) // 2 + 1
++        assert sum(self.shape) % 2 == 0
++
++    def _kernel(self):
++        w = self.qkv
++        return _compiled(w.weight.device.index, w.k, w.split, self.shape, w.mx)
++
++    def supports(self, rows: int) -> bool:
++        return 1 <= rows <= MAX_ROWS
++
++    def prepare(self) -> None:
++        self._kernel()
++
++    def forward(
++        self, x, slots, q, kv_cache, index_slots, index_q, index_weights, index_cache,
++        topk,
++    ):  # fmt: skip
++        """`q` [M, heads, 256] BF16; `kv_cache` [blocks, N, 528] and `index_cache`
++        [blocks, N, 132] bytes with the int64 slots of the rows in each; `index_q`
++        [M, padded, 128] FP8 and `index_weights` [M, padded] BF16, of which only the
++        real heads are written; `topk` [M, k] int32, cleared to -1."""
++        assert x.dtype == index_weights.dtype == torch.bfloat16 and x.is_contiguous()
++        assert self.supports(x.shape[0]) and x.shape[1] == self.qkv.k
++        assert q.is_contiguous() and index_q.is_contiguous()
++        for s in (slots, index_slots):
++            assert s.dtype == torch.int64 and s.is_contiguous()
++            assert s.shape[0] >= x.shape[0]
++        assert topk.dtype == torch.int32 and topk.shape[1] % 4 == 0
++        args = dict(
++            self.static, rows=x.shape[0], x=x, slots=slots, q=q,
++            kv=kv_cache, kv_stride=kv_cache.stride(0), kv_page=kv_cache.shape[1],
++            index_slots=index_slots, iq=index_q, iw=index_weights,
++            ik=index_cache, ik_stride=index_cache.stride(0),
++            ik_page=index_cache.shape[1],
++            topk=topk, topk_stride=topk.stride(0) * 4, topk_tokens=topk.shape[1],
++        )  # fmt: skip
++        self._kernel()(_arguments(args), Int32(self.clusters), stream(x.device))
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..71102c7994f36dda659dcfe84a69eeebe743c5b3
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The Gated DeltaProduct mixer of a verify step in three launches: one GEMM for q, k,
++v, the output gate and the decay / beta logits, `gdp_recurrence`, and o_proj.
++"""
++
++from collections.abc import Sequence
++
++import torch
++import torch.nn.functional as F
++from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
++    WarpSplitKTactic,
++    run_warp_splitk_dense,
++)
++
++from .gdp_recurrence import (
++    HEAD_COLUMNS,
++    HEAD_LOGITS,
++    TOKENS,
++    VALUE,
++    compile_recurrence,
++    gdp_recurrence,
++)
++from .stages import GdpStage
++
++_SPLIT_K_ROWS = 16  # cuBLAS past it
++_OUTPUT_TILE = 32
++
++
++class FusedGdp(GdpStage):
++    @classmethod
++    def unsupported(cls, modules):
++        dtypes = (torch.bfloat16, torch.float32)
++        if all(attn.get_state_dtype() == dtypes for attn in modules):
++            return None
++        return "a BF16 mamba_cache_dtype and an FP32 mamba_ssm_cache_dtype"
++
++    def supports(self, rows):
++        return rows % TOKENS == 0
++
++    def prepare(self, rows: Sequence[int]):
++        self.input_weights = {}
++        for attn in self.modules:
++            # One weight, padded to whole output tiles. The stock forward keeps running
++            # on views of it.
++            parts = [attn.wqkv_gate.weight, attn.w_decay_beta.weight]
++            columns = sum(len(part) for part in parts)
++            weight = F.pad(torch.cat(parts), (0, 0, 0, -columns % _OUTPUT_TILE))
++            for part, view in zip(
++                parts, weight[:columns].split([len(p) for p in parts])
++            ):
++                part.data = view
++            self.input_weights[attn] = weight
++        # A first call compiles. The modules' weights have the same shapes.
++        for projection in (weight, attn.o_proj.weight):
++            for r in rows:
++                _project(projection, projection.new_zeros(r, projection.shape[1]))
++        compile_recurrence(weight.device)
++
++    def __call__(self, step, attn, read):
++        requests = step.rows // TOKENS
++        metadata = step.metadata[attn.prefix]
++        # Padding requests have null slots: the kernel zeroes their rows.
++        slots = metadata.spec_state_indices_tensor[:requests]
++        accepted = metadata.num_accepted_tokens[:requests]
++        conv_state, conv_weight = attn._conv_state_and_weight()
++        heads = attn.local_v_heads
++        x = _project(self.input_weights[attn], read.normed)
++        out = gdp_recurrence(
++            x[:, : heads * HEAD_COLUMNS],
++            x[:, heads * HEAD_COLUMNS : heads * (HEAD_COLUMNS + HEAD_LOGITS)],
++            conv_weight,
++            attn.o_norm.weight,
++            attn.A_log,
++            attn.dt_bias,
++            attn.decay_lower_bound,
++            attn.o_norm.eps,
++            conv_state,
++            attn.kv_cache[1],
++            slots,
++            accepted,
++            x.new_empty(step.rows, heads * VALUE),
++        )
++        return _project(attn.o_proj.weight, out)
++
++
++def _project(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++    rows, k = x.shape
++    out = x.new_empty(rows, len(weight))
++    if rows > _SPLIT_K_ROWS:
++        return torch.mm(x, weight.t(), out=out)
++    k_tile = 256 if k % 256 == 0 else 128
++    tiles = k // k_tile
++    # A ring of 4 K tiles, or all of o_proj's 5 or 6.
++    tactic = WarpSplitKTactic(
++        output_tile=_OUTPUT_TILE,
++        token_tile=8 if rows <= 8 else 16,
++        k_tile=k_tile,
++        stages=tiles if tiles <= 6 else 4,
++        b_loader_warps=2,
++    )
++    return run_warp_splitk_dense(x, weight.t(), out, pdl=True, tactic=tactic)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9873df2b4e68df4245a29696349ea647804d6b0a
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py
+@@ -0,0 +1,471 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The Gated DeltaProduct mixer between its two GEMMs in one CUDA kernel: the width-4
++causal convolution and its state, the L2 norms, the decay and beta gates, the delta rule
++over a verify window with a state snapshot per token, and the gated output RMSNorm.
++
++One CTA runs one (request, head). `LANES` threads share a state row, as in FlashInfer's
++Cake kernel, and every step is the instruction sequence of the stock kernel it replaces
++(`gdn_decode_prep`'s convolution, Cake, `layer_norm_fwd_kernel`), so for the same
++projections the states and outputs are Cake's bit for bit. `lower_bound` clamps the log
++decay, which released FlashInfer's Cake cannot.
++
++Before the PDL wait the kernel reads weights, the slot table and this layer's states,
++which the previous step's graph wrote. So the kernel before it must start its dependents
++only after its own wait. The mixer's GEMMs do: split-K waits first, cuBLAS never starts
++them early.
++"""
++
++# CUDA sources: their lines keep the kernel's own layout.
++# ruff: noqa: E501
++
++import ctypes
++import math
++from functools import cache
++
++import torch
++
++from vllm.models.nemotron_shortcut.nvidia.gdp_recur import load_kernels
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++
++TOKENS = 4  # per request
++HOUSEHOLDER = 3
++KEY = 128
++VALUE = 64
++# Projection columns of a head: q, k, v, output gate.
++HEAD_COLUMNS = KEY + HOUSEHOLDER * (KEY + VALUE) + VALUE
++HEAD_LOGITS = 1 + HOUSEHOLDER  # decay, betas
++
++_NAME = "mistral5_gdp_recurrence"
++_THREADS = 256
++_HALF_SM_BYTES = 110_000  # with the static arrays, over half of an SM's shared memory
++_SOURCE = r"""
++typedef unsigned short u16;
++typedef unsigned int u32;
++typedef unsigned long long u64;
++#define T 4
++#define NHH 3
++#define DK 128
++#define DV 64
++#define LANES 8
++#define RPL 2  // state rows per lane
++#define NCH (DK / (4 * LANES))
++#define NPR (2 * NCH)
++#define THREADS (DV / RPL * LANES)
++#define NWARPS (THREADS / 32)
++#define QK_VECS (T * (1 + NHH))
++#define V_CHANNELS (NHH * DV)
++
++__device__ __forceinline__ float bf(u16 x) { return __uint_as_float((u32)x << 16); }
++__device__ __forceinline__ float bf_lo(u32 x) { return __uint_as_float(x << 16); }
++__device__ __forceinline__ float bf_hi(u32 x) { return __uint_as_float(x & 0xffff0000u); }
++__device__ __forceinline__ u16 to_bf(float x) {
++  u16 r; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x)); return r;
++}
++__device__ __forceinline__ float2 fma2(float2 a, float2 b, float2 c) {
++  float2 r;
++  asm("fma.rn.ftz.f32x2 %0, %1, %2, %3;" : "=l"(*(u64*)&r)
++      : "l"(*(const u64*)&a), "l"(*(const u64*)&b), "l"(*(const u64*)&c));
++  return r;
++}
++__device__ __forceinline__ float2 mul2(float2 a, float2 b) {
++  float2 r;
++  asm("mul.rn.ftz.f32x2 %0, %1, %2;" : "=l"(*(u64*)&r)
++      : "l"(*(const u64*)&a), "l"(*(const u64*)&b));
++  return r;
++}
++__device__ __forceinline__ float rcp(float x) {
++  float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r;
++}
++// Triton's tl.exp, fp32 division and tl.rsqrt.
++__device__ __forceinline__ float tl_exp(float x) {
++  float r; asm("{ .reg .f32 t; mul.f32 t, %1, 0f3FB8AA3B; ex2.approx.f32 %0, t; }" : "=f"(r) : "f"(x)); return r;
++}
++__device__ __forceinline__ float tl_div(float a, float b) {
++  float r; asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r;
++}
++__device__ __forceinline__ float tl_rsqrt(float x) {
++  float r; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r;
++}
++// The convolution and SiLU of one channel, rounded to BF16.
++__device__ __forceinline__ u16 conv(u16 x0, u16 x1, u16 x2, u16 x3, const u16* w) {
++  // PyTorch's promotion rounds each BF16 product before the FP32 sum.
++  float acc = 0.0f + bf(to_bf(bf(x0) * bf(w[0])));
++  acc += bf(to_bf(bf(x1) * bf(w[1])));
++  acc += bf(to_bf(bf(x2) * bf(w[2])));
++  acc += bf(to_bf(bf(x3) * bf(w[3])));
++  return to_bf(tl_div(acc, 1.0f + tl_exp(-acc)));
++}
++
++struct Args {
++  const u16* x; long long x_row;            // [R, 768 heads]: q, k, v, gate
++  const u16* logits; long long logits_row;  // [R, 4 heads]: decay, betas (head-major)
++  const u16* conv_weight;                   // [704 heads, 4]
++  const u16* norm_weight;                   // [64 heads]
++  const float* a_log; const float* dt_bias;
++  u16* conv_state; long long cs_slot, cs_dim, cs_tok;
++  float* state; long long st_slot, st_head, st_row;
++  const int* slots; long long slots_row;    // [B, >= T]
++  const int* accepted;                      // [B]
++  u16* out; long long out_row;              // [R, 64 heads]
++  int heads, null_slot;
++  float scale, lower_bound, eps;
++};
++
++extern "C" __global__ void __launch_bounds__(THREADS) mistral5_gdp_recurrence(Args p) {
++  __shared__ __align__(16) float sK[T * NHH][DK];
++  __shared__ __align__(16) float sQ[T][DK];
++  __shared__ __align__(16) float sV[T * NHH][DV];
++  __shared__ float sO[T][DV];
++  __shared__ float sBeta[T * NHH], sAlpha[T];
++
++  asm volatile("griddepcontrol.launch_dependents;");
++  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++  const int b = blockIdx.x / p.heads, h = blockIdx.x - b * p.heads;
++  const int H = p.heads;
++  const long long token0 = (long long)b * T;
++  const int* slots = p.slots + b * p.slots_row;
++  const int offset = p.accepted[b] - 1;
++  const int conv_slot = slots[0];
++  const int read_slot = conv_slot > p.null_slot ? slots[offset] : p.null_slot;
++  u16* out = p.out + token0 * p.out_row + h * DV;
++  // CUDA-graph padding: no state, zero outputs.
++  if (read_slot <= p.null_slot) {
++    asm volatile("griddepcontrol.wait;");
++    for (int i = tid; i < T * DV; i += THREADS) out[(i / DV) * p.out_row + i % DV] = 0;
++    return;
++  }
++
++  const int g = tid / LANES, u = tid % LANES;
++  const long long rows_at = h * p.st_head + (long long)(g * RPL) * p.st_row + u * 4;
++  float2 S[RPL][NPR];
++  {
++    const float* sp = p.state + read_slot * p.st_slot + rows_at;
++#pragma unroll
++    for (int i = 0; i < RPL; ++i)
++#pragma unroll
++      for (int c = 0; c < NCH; ++c) {
++        const float4 s = *reinterpret_cast<const float4*>(sp + i * p.st_row + c * 4 * LANES);
++        S[i][2 * c] = make_float2(s.x, s.y);
++        S[i][2 * c + 1] = make_float2(s.z, s.w);
++      }
++  }
++
++  // q and k: one warp per (token, vector), four channels per lane; v: one channel per
++  // thread. Each reads the three prior inputs and the filter before the wait.
++  constexpr int QK_PER_WARP = (QK_VECS + NWARPS - 1) / NWARPS;
++  constexpr int V_PER_THREAD = (V_CHANNELS + THREADS - 1) / THREADS;
++  u16* cs = p.conv_state + conv_slot * p.cs_slot;
++  u16 taps[QK_PER_WARP][4][3], vtaps[V_PER_THREAD][3];
++  u32 filter[QK_PER_WARP][8], vfilter[V_PER_THREAD][2];
++#pragma unroll
++  for (int n = 0; n < QK_PER_WARP; ++n) {
++    const int vec = warp + n * NWARPS, s = vec / T;
++    if (vec < QK_VECS) {
++      const int ch = (s == 0 ? h * DK : H * DK + (h * NHH + s - 1) * DK) + 4 * lane;
++#pragma unroll
++      for (int e = 0; e < 4; ++e)
++#pragma unroll
++        for (int i = 0; i < 3; ++i) taps[n][e][i] = cs[(ch + e) * p.cs_dim + (offset + i) * p.cs_tok];
++      const uint4 lo = *reinterpret_cast<const uint4*>(p.conv_weight + ch * 4);
++      const uint4 hi = *reinterpret_cast<const uint4*>(p.conv_weight + ch * 4 + 8);
++      filter[n][0] = lo.x; filter[n][1] = lo.y; filter[n][2] = lo.z; filter[n][3] = lo.w;
++      filter[n][4] = hi.x; filter[n][5] = hi.y; filter[n][6] = hi.z; filter[n][7] = hi.w;
++    }
++  }
++  const int v_base = H * DK * (1 + NHH) + h * NHH * DV;
++#pragma unroll
++  for (int n = 0; n < V_PER_THREAD; ++n) {
++    const int c = tid + n * THREADS;
++    if (c < V_CHANNELS) {
++#pragma unroll
++      for (int i = 0; i < 3; ++i) vtaps[n][i] = cs[(v_base + c) * p.cs_dim + (offset + i) * p.cs_tok];
++      const uint2 w = *reinterpret_cast<const uint2*>(p.conv_weight + (v_base + c) * 4);
++      vfilter[n][0] = w.x; vfilter[n][1] = w.y;
++    }
++  }
++  float a_log = 0.0f, dt = 0.0f, nw0 = 0.0f, nw1 = 0.0f;
++  if (tid < T) { a_log = p.a_log[h]; dt = p.dt_bias[h]; }
++  if (warp < T) { nw0 = bf(p.norm_weight[h * DV + 2 * lane]); nw1 = bf(p.norm_weight[h * DV + 2 * lane + 1]); }
++
++  asm volatile("griddepcontrol.wait;");
++
++  const u16* x = p.x + token0 * p.x_row;
++  uint2 in[QK_PER_WARP][T];
++  u16 vin[V_PER_THREAD][T];
++#pragma unroll
++  for (int n = 0; n < QK_PER_WARP; ++n) {
++    const int vec = warp + n * NWARPS, s = vec / T;
++    if (vec < QK_VECS) {
++      const int ch = (s == 0 ? h * DK : H * DK + (h * NHH + s - 1) * DK) + 4 * lane;
++#pragma unroll
++      for (int i = 0; i < T; ++i) in[n][i] = *reinterpret_cast<const uint2*>(x + i * p.x_row + ch);
++    }
++  }
++#pragma unroll
++  for (int n = 0; n < V_PER_THREAD; ++n) {
++    const int c = tid + n * THREADS;
++    if (c < V_CHANNELS)
++#pragma unroll
++      for (int i = 0; i < T; ++i) vin[n][i] = x[i * p.x_row + v_base + c];
++  }
++  const u16* logits = p.logits + token0 * p.logits_row;
++  u16 braw = 0, araw = 0, zraw[RPL] = {};
++  if (tid < T * NHH) braw = logits[(tid / NHH) * p.logits_row + H + h * NHH + tid % NHH];
++  if (tid < T) araw = logits[tid * p.logits_row + h];
++  if (u < T)
++#pragma unroll
++    for (int i = 0; i < RPL; ++i) zraw[i] = x[u * p.x_row + H * (HEAD_COLUMNS - DV) + h * DV + g * RPL + i];
++
++#pragma unroll
++  for (int n = 0; n < QK_PER_WARP; ++n) {
++    const int vec = warp + n * NWARPS, s = vec / T, t = vec % T;
++    if (vec < QK_VECS) {
++      float y[4];
++#pragma unroll
++      for (int e = 0; e < 4; ++e) {
++        u16 win[3 + T];
++        win[0] = taps[n][e][0]; win[1] = taps[n][e][1]; win[2] = taps[n][e][2];
++#pragma unroll
++        for (int i = 0; i < T; ++i) {
++          const u32 pair = e < 2 ? in[n][i].x : in[n][i].y;
++          win[3 + i] = (u16)(e & 1 ? pair >> 16 : pair);
++        }
++        const u16 w[4] = {(u16)filter[n][2 * e], (u16)(filter[n][2 * e] >> 16),
++                          (u16)filter[n][2 * e + 1], (u16)(filter[n][2 * e + 1] >> 16)};
++        u16 a0 = win[0], a1 = win[1], a2 = win[2], a3 = win[3];
++#pragma unroll
++        for (int i = 1; i < T; ++i)
++          if (t == i) { a0 = win[i]; a1 = win[i + 1]; a2 = win[i + 2]; a3 = win[i + 3]; }
++        y[e] = bf(conv(a0, a1, a2, a3, w));
++      }
++      const float2 y0 = make_float2(y[0], y[1]), y1 = make_float2(y[2], y[3]);
++      const float2 sq = fma2(y1, y1, fma2(y0, y0, make_float2(0.0f, 0.0f)));
++      float sum = sq.x + sq.y;
++#pragma unroll
++      for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++      float norm = rsqrtf(sum + 1e-06f);
++      if (s == 0) norm = norm * p.scale;
++      const float2 norm2 = make_float2(norm, norm);
++      const float2 z0 = mul2(y0, norm2), z1 = mul2(y1, norm2);
++      float* dst = s == 0 ? &sQ[t][4 * lane] : &sK[t * NHH + s - 1][4 * lane];
++      *reinterpret_cast<float4*>(dst) = make_float4(z0.x, z0.y, z1.x, z1.y);
++    }
++  }
++#pragma unroll
++  for (int n = 0; n < V_PER_THREAD; ++n) {
++    const int c = tid + n * THREADS;
++    if (c < V_CHANNELS) {
++      const u16 w[4] = {(u16)vfilter[n][0], (u16)(vfilter[n][0] >> 16), (u16)vfilter[n][1], (u16)(vfilter[n][1] >> 16)};
++      const u16 win[3 + T] = {vtaps[n][0], vtaps[n][1], vtaps[n][2], vin[n][0], vin[n][1], vin[n][2], vin[n][3]};
++#pragma unroll
++      for (int t = 0; t < T; ++t)
++        sV[t * NHH + c / DV][c % DV] = bf(conv(win[t], win[t + 1], win[t + 2], win[t + 3], w));
++    }
++  }
++  if (tid < T * NHH) sBeta[tid] = rcp(1.0f + __expf(-bf(braw)));
++  if (tid < T) {
++    const float xv = bf(araw) + dt;
++    float softplus = xv;
++    if (xv <= 20.0f) {
++      float lg; asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(lg) : "f"(1.0f + __expf(xv)));
++      softplus = lg * 0.6931472f;
++    }
++    sAlpha[tid] = __expf(fmaxf(-__expf(a_log) * softplus, p.lower_bound));
++  }
++  __syncthreads();
++
++  // Every thread has read the old window: store [c1, c2, x0, .., x3].
++#pragma unroll
++  for (int n = 0; n < QK_PER_WARP; ++n) {
++    const int vec = warp + n * NWARPS, s = vec / T;
++    if (vec < QK_VECS && vec % T == 0) {
++      const int ch = (s == 0 ? h * DK : H * DK + (h * NHH + s - 1) * DK) + 4 * lane;
++#pragma unroll
++      for (int e = 0; e < 4; ++e) {
++        u16* row = cs + (ch + e) * p.cs_dim;
++        row[0] = taps[n][e][1];
++        row[p.cs_tok] = taps[n][e][2];
++#pragma unroll
++        for (int i = 0; i < T; ++i) {
++          const u32 pair = e < 2 ? in[n][i].x : in[n][i].y;
++          row[(2 + i) * p.cs_tok] = (u16)(e & 1 ? pair >> 16 : pair);
++        }
++      }
++    }
++  }
++#pragma unroll
++  for (int n = 0; n < V_PER_THREAD; ++n) {
++    const int c = tid + n * THREADS;
++    if (c < V_CHANNELS) {
++      u16* row = cs + (v_base + c) * p.cs_dim;
++      row[0] = vtaps[n][1];
++      row[p.cs_tok] = vtaps[n][2];
++#pragma unroll
++      for (int i = 0; i < T; ++i) row[(2 + i) * p.cs_tok] = vin[n][i];
++    }
++  }
++
++  float o_own[RPL] = {};
++#pragma unroll 1
++  for (int t = 0; t < T; ++t) {
++    const float2 alpha = make_float2(sAlpha[t], sAlpha[t]);
++#pragma unroll
++    for (int i = 0; i < RPL; ++i)
++#pragma unroll
++      for (int c = 0; c < NPR; ++c) S[i][c] = mul2(S[i][c], alpha);
++    // The updates (j < NHH), then the readout with q.
++#pragma unroll
++    for (int j = 0; j <= NHH; ++j) {
++      const float* vecs = j < NHH ? &sK[t * NHH + j][0] : &sQ[t][0];
++      float2 kk[NPR];
++#pragma unroll
++      for (int c = 0; c < NCH; ++c) {
++        const float4 k = *reinterpret_cast<const float4*>(vecs + u * 4 + 4 * LANES * c);
++        kk[2 * c] = make_float2(k.x, k.y);
++        kk[2 * c + 1] = make_float2(k.z, k.w);
++      }
++      float dot[RPL];
++#pragma unroll
++      for (int i = 0; i < RPL; ++i) {
++        float2 acc = make_float2(0.0f, 0.0f);
++#pragma unroll
++        for (int c = 0; c < NPR; ++c) acc = fma2(S[i][c], kk[c], acc);
++        dot[i] = acc.x + acc.y;
++      }
++#pragma unroll
++      for (int o = 1; o < LANES; o <<= 1)
++#pragma unroll
++        for (int i = 0; i < RPL; ++i) dot[i] = dot[i] + __shfl_xor_sync(0xffffffffu, dot[i], o);
++      if (j < NHH) {
++#pragma unroll
++        for (int i = 0; i < RPL; ++i) {
++          const float vn = (sV[t * NHH + j][g * RPL + i] - dot[i]) * sBeta[t * NHH + j];
++          const float2 vn2 = make_float2(vn, vn);
++#pragma unroll
++          for (int c = 0; c < NPR; ++c) S[i][c] = fma2(kk[c], vn2, S[i][c]);
++        }
++      } else if (u == t) {
++#pragma unroll
++        for (int i = 0; i < RPL; ++i) o_own[i] = bf(to_bf(dot[i]));
++      }
++    }
++    if (slots[t] > p.null_slot) {
++      float* dp = p.state + slots[t] * p.st_slot + rows_at;
++#pragma unroll
++      for (int i = 0; i < RPL; ++i)
++#pragma unroll
++        for (int c = 0; c < NCH; ++c)
++          *reinterpret_cast<float4*>(dp + i * p.st_row + c * 4 * LANES) =
++              make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
++    }
++  }
++
++  if (u < T)
++#pragma unroll
++    for (int i = 0; i < RPL; ++i) {
++      const float z = bf(zraw[i]);
++      sO[u][g * RPL + i] = o_own[i] * (z * tl_div(1.0f, 1.0f + tl_exp(-z)));
++    }
++  __syncthreads();
++  if (warp < T) {
++    const float x0 = sO[warp][2 * lane], x1 = sO[warp][2 * lane + 1];
++    float sum = __fmaf_rn(x0, x0, __fmul_rn(x1, x1));
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    const float rstd = tl_rsqrt(tl_div(sum, DV) + p.eps);
++    u16* row = out + warp * p.out_row + 2 * lane;
++    row[0] = to_bf(x0 * rstd * nw0);
++    row[1] = to_bf(x1 * rstd * nw1);
++  }
++}
++"""
++
++
++class _Args(ctypes.Structure):
++    _P, _L, _I, _F = ctypes.c_void_p, ctypes.c_longlong, ctypes.c_int, ctypes.c_float
++    _fields_ = [
++        ("x", _P), ("x_row", _L), ("logits", _P), ("logits_row", _L),
++        ("conv_weight", _P), ("norm_weight", _P), ("a_log", _P), ("dt_bias", _P),
++        ("conv_state", _P), ("cs_slot", _L), ("cs_dim", _L), ("cs_tok", _L),
++        ("state", _P), ("st_slot", _L), ("st_head", _L), ("st_row", _L),
++        ("slots", _P), ("slots_row", _L), ("accepted", _P), ("out", _P), ("out_row", _L),
++        ("heads", _I), ("null_slot", _I), ("scale", _F), ("lower_bound", _F), ("eps", _F),
++    ]  # fmt: skip
++
++
++@cache
++def compile_recurrence(device: torch.device):
++    from cuda.bindings import driver as cu
++
++    defines = [f"-DHEAD_COLUMNS={HEAD_COLUMNS}"]
++    ((function, module),) = load_kernels(
++        device, _SOURCE, f"{_NAME}.cu", defines, (_NAME,)
++    )
++    attribute = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
++    (status,) = cu.cuFuncSetAttribute(function, attribute, _HALF_SM_BYTES)
++    assert status == cu.CUresult.CUDA_SUCCESS, status
++    return function, module
++
++
++def gdp_recurrence(
++    x: torch.Tensor,  # [R, 768 * heads] BF16: q, k, v and the output gate
++    logits: torch.Tensor,  # [R, 4 * heads] BF16: decay, head-major betas
++    conv_weight: torch.Tensor,  # [704 * heads, 4] BF16
++    norm_weight: torch.Tensor,  # [64 * heads] BF16
++    a_log: torch.Tensor,  # [heads] FP32
++    dt_bias: torch.Tensor,  # [heads] FP32
++    lower_bound: float | None,
++    eps: float,
++    conv_state: torch.Tensor,  # [slots, 704 * heads, >= 6] BF16
++    state: torch.Tensor,  # [slots, heads, 64, 128] FP32
++    slots: torch.Tensor,  # [requests, 4] int32: token t's state goes to slots[:, t]
++    # [requests] int32: a window starts from slots[accepted - 1]; if that is the null
++    # slot, the request is graph padding and gets zeros.
++    accepted: torch.Tensor,
++    out: torch.Tensor,  # [R, 64 * heads] BF16
++) -> torch.Tensor:
++    from cuda.bindings import driver as cu
++
++    heads = a_log.shape[0]
++    requests = slots.shape[0]
++    assert x.shape == (requests * TOKENS, heads * HEAD_COLUMNS), x.shape
++    assert logits.shape == (x.shape[0], heads * HEAD_LOGITS), logits.shape
++    assert conv_state.shape[1:] == (heads * (HEAD_COLUMNS - VALUE), TOKENS + 2)
++    assert state.shape[1:] == (heads, VALUE, KEY) and state.stride(3) == 1
++    assert conv_weight.is_contiguous() and norm_weight.is_contiguous()
++    assert slots.dtype == accepted.dtype == torch.int32 and slots.stride(1) == 1
++    assert accepted.stride(0) == 1 and out.stride(1) == 1
++    assert state.dtype == a_log.dtype == dt_bias.dtype == torch.float32
++    bf16 = (x, logits, conv_weight, norm_weight, conv_state, out)
++    assert all(t.dtype == torch.bfloat16 for t in bf16)
++    assert x.data_ptr() % 8 == 0 and x.stride(0) % 4 == 0
++    assert conv_weight.data_ptr() % 16 == 0 and state.data_ptr() % 16 == 0
++    args = _Args(
++        x.data_ptr(), x.stride(0), logits.data_ptr(), logits.stride(0),
++        conv_weight.data_ptr(), norm_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(),
++        conv_state.data_ptr(), *conv_state.stride(),
++        state.data_ptr(), *state.stride()[:3],
++        slots.data_ptr(), slots.stride(0), accepted.data_ptr(), out.data_ptr(), out.stride(0),
++        heads, NULL_BLOCK_ID, KEY**-0.5, -math.inf if lower_bound is None else lower_bound, eps,
++    )  # fmt: skip
++    function, _ = compile_recurrence(x.device)
++    pdl = cu.CUlaunchAttribute()
++    pdl.id = (
++        cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
++    )
++    pdl.value.programmaticStreamSerializationAllowed = 1
++    config = cu.CUlaunchConfig()
++    ctas = requests * heads
++    config.gridDimX, config.gridDimY, config.gridDimZ = ctas, 1, 1
++    config.blockDimX, config.blockDimY, config.blockDimZ = _THREADS, 1, 1
++    config.hStream = cu.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
++    # Two CTAs fit an SM. Up to one per SM, unused shared memory keeps them apart.
++    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
++    config.sharedMemBytes = _HALF_SM_BYTES if sms // 2 < ctas <= sms else 0
++    config.attrs, config.numAttrs = [pdl], 1
++    pointers = (ctypes.c_void_p * 1)(ctypes.addressof(args))
++    (status,) = cu.cuLaunchKernelEx(config, function, ctypes.addressof(pointers), 0)
++    if status != cu.CUresult.CUDA_SUCCESS:
++        raise RuntimeError(f"{_NAME} launch failed: {status}")
++    return out
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/moe.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/moe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0117d31f7335c0b7b6292c0e0198bb4d58bd3a6
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/moe.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The stock MoE with its routed branch on a side stream, beside the block's GDP or
++attention, whose output it does not read."""
++
++from collections.abc import Generator
++from contextlib import contextmanager
++from typing import NamedTuple
++
++import torch
++
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.platforms import current_platform
++
++from ..moe import MistralLatentMoE
++from .stages import MoeStage, Read, SublayerOutput
++from .stock import unreduced
++
++
++def _kernel(mlp: MistralLatentMoE):
++    return mlp.experts.routed_experts.quant_method.moe_kernel.fused_experts
++
++
++@contextmanager
++def _branch_experts(
++    mlp: MistralLatentMoE, memset: torch.cuda.Stream
++) -> Generator[None]:
++    """Leave the experts' output TP-partial, and clear it on `memset` first."""
++    config, kernel = mlp.experts.moe_config, _kernel(mlp)
++    stock = config.skip_final_all_reduce, kernel._aux_stream
++    config.skip_final_all_reduce, kernel._aux_stream = True, memset
++    try:
++        yield
++    finally:
++        config.skip_final_all_reduce, kernel._aux_stream = stock
++
++
++class Started(NamedTuple):
++    routed: torch.Tensor  # the stage's routed output; at TP > 1 the TP-partial latent
++    shortcut: Read  # held until the join: the allocator must not reuse it before
++
++
++class OverlappedMoe(MoeStage):
++    @classmethod
++    def unsupported(cls, modules):
++        # flashinfer#10950: some tactics can hang if other kernels delay them. The
++        # tables leave them out, the autotuner (None) does not.
++        if current_platform.is_device_capability(100) and all(
++            getattr(_kernel(mlp), "_tactics", None) is not None for mlp in modules
++        ):
++            return None
++        return (
++            "an SM100 GPU, the flashinfer_cutedsl moe_backend and no FlashInfer "
++            "autotuning"
++        )
++
++    def prepare(self, rows):
++        # The priority has its own pool: a default stream can be the one that captures.
++        self.side, self.memset = (torch.cuda.Stream(priority=-1) for _ in range(2))
++        # The residual that the fused all-reduce and norm would add: none.
++        weight = self.modules[0].routed_expert_norm.weight
++        self.zeros = weight.new_zeros(max(rows), len(weight))
++
++    def start(self, mlp, shortcut):
++        self.side.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(self.side), _branch_experts(mlp, self.memset):
++            logits, _ = mlp.gate(shortcut.normed)
++            latent, _ = mlp.routed_expert_down_proj(shortcut.linear_input)
++            routed = mlp.experts(latent, logits)
++            if self.config.tp_size == 1:
++                routed = mlp.routed_expert_norm(routed)
++                routed, _ = mlp.routed_expert_up_proj(routed)
++        return Started(routed, shortcut)
++
++    def __call__(self, mlp, ffn, started):
++        with unreduced(mlp.shared_experts.w2):
++            shared = mlp.shared_experts(ffn.linear_input)
++        torch.cuda.current_stream().wait_stream(self.side)
++        routed = started.routed
++        if self.config.tp_size > 1:
++            # On the main stream, like every collective: all ranks need one order.
++            norm = mlp.routed_expert_norm
++            if mlp.fuse_routed_ar_norm:
++                routed = torch.ops.vllm.mistral5_allreduce_rms_norm(
++                    routed,
++                    self.zeros[: len(routed)],
++                    norm.weight,
++                    norm.variance_epsilon,
++                )
++            else:
++                routed = norm(tensor_model_parallel_all_reduce(routed))
++            routed, _ = mlp.routed_expert_up_proj(routed)
++        return SublayerOutput(shared, routed)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/policy.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd978081eda527e06e08058a88ab10e43f113e8c
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/policy.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Which implementation each stage runs, by the rows of the step."""
++
++import importlib
++from collections.abc import Iterable, Mapping, Sequence
++from typing import TYPE_CHECKING, Any
++
++import regex as re
++from torch import nn
++
++from vllm.logger import init_logger
++
++from .stages import STAGES, Stage
++
++if TYPE_CHECKING:
++    from . import DecodeConfig
++
++logger = init_logger(__name__)
++
++# Stage name -> implementation name -> "module:class", relative to this package.
++# "stock" (`stock.py`) always exists.
++IMPLEMENTATIONS: dict[str, dict[str, str]] = {stage.name: {} for stage in STAGES}
++IMPLEMENTATIONS["gdp"]["fused"] = "gdp:FusedGdp"
++IMPLEMENTATIONS["attention"]["fused"] = "attention:FusedAttention"
++IMPLEMENTATIONS["moe"]["overlap"] = "moe:OverlappedMoe"
++
++# Model -> stage name -> "rows:implementation", e.g. "1-4:stock,8-64:fused". Rows
++# that an entry leaves out run stock. `additional_config["policy"]` replaces entries.
++_MEASURED = {"gdp": "4-64:fused", "attention": "4-64:fused", "moe": "1-64:overlap"}
++DEFAULT: dict[str, dict[str, str]] = {"nano": _MEASURED, "flash": _MEASURED}
++
++
++def rows_table(spec: str) -> dict[int, str]:
++    """`"1-4:fused,8:stock"` as rows -> implementation; later items win."""
++    table = {}
++    for item in filter(None, str(spec).split(",")):
++        match = re.fullmatch(r"(\d+)(?:-(\d+))?:(\w+)", item)
++        if match is None:
++            raise ValueError(f"Policy item {item!r} is not 'rows:implementation'")
++        first, last, implementation = match.groups()
++        rows = range(int(first), int(last or first) + 1)
++        table.update(dict.fromkeys(rows, implementation))
++    return table
++
++
++class Policy:
++    """`entries` were asked for. A stage of `defaults` runs stock where it can't run."""
++
++    def __init__(
++        self, entries: Mapping[str, str], defaults: Mapping[str, str] | None = None
++    ) -> None:
++        self.requested = frozenset(entries)
++        self.entries = {**(defaults or {}), **entries}
++        self.tables = {name: rows_table(spec) for name, spec in self.entries.items()}
++        for name, table in self.tables.items():
++            if name not in IMPLEMENTATIONS:
++                raise ValueError(f"Unknown specialized decode stage {name!r}")
++            if unknown := set(table.values()) - {"stock", *IMPLEMENTATIONS[name]}:
++                raise ValueError(f"Unknown {name} implementations {sorted(unknown)}")
++
++
++class Stages:
++    """The stages of the target and the draft, one instance per implementation."""
++
++    def __init__(
++        self, config: "DecodeConfig", modules: Mapping[str, Sequence[nn.Module]]
++    ) -> None:
++        from .stock import STOCK
++
++        self._config = config
++        self._modules = modules
++        self._stock = {name: STOCK[name](modules[name], config) for name in modules}
++        self.prepared: dict[tuple[str, int], Stage] = {}
++
++    def prepare(self, rows: Mapping[str, Iterable[int]]) -> None:
++        """Build and prepare every stage for the rows (by stage name) that the policy
++        gives it."""
++        for name, table in self._config.policy.tables.items():
++            for choice in sorted(set(table.values()) - {"stock"}):
++                cls = _load(name, choice)
++                if missing := cls.unsupported(self._modules[name]):
++                    reason = f"The {choice} {name} stage needs {missing}."
++                    if name in self._config.policy.requested:
++                        raise ValueError(reason)
++                    logger.info_once("Running the stock %s stage. %s", name, reason)
++                    continue
++                stage = cls(self._modules[name], self._config)
++                selected = [
++                    r
++                    for r in sorted(rows[name])
++                    if table.get(r) == choice and stage.supports(r)
++                ]
++                if selected:
++                    stage.prepare(selected)
++                    self.prepared.update({(name, r): stage for r in selected})
++
++    def select(self, name: str, rows: int) -> Any:
++        """The stage to run: stock unless another one was prepared for `rows`."""
++        return self.prepared.get((name, rows), self._stock[name])
++
++
++def _load(name: str, choice: str) -> type[Stage]:
++    module, _, cls = IMPLEMENTATIONS[name][choice].partition(":")
++    return getattr(importlib.import_module(f".{module}", __package__), cls)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/__init__.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..208f01a7cb5ee04c88d276fec2082cd4e830884b
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/decode.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d60387d5ed8dbd0f9c96ac9c9324a14d2d3d4f49
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/decode.py
+@@ -0,0 +1,162 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The target's executor: `Mistral5Model.forward` of a decode step, stage by stage."""
++
++from collections.abc import Sequence
++from typing import TYPE_CHECKING, Any
++
++import torch
++from torch import nn
++
++from vllm.config import CUDAGraphMode
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
++from vllm.sequence import IntermediateTensors
++from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
++
++from ...gdp import MistralGDPAttention
++from ...moe import MistralLatentMoE
++from ...sparse_mqa import SparseMQAMetadata
++from ...wide_residual import wide_reads
++from .. import MAX_REQUESTS
++from ..policy import Stages
++from ..stages import Read, Step, SublayerOutput
++from ..stock import unreduced
++
++if TYPE_CHECKING:
++    from ...model import Mistral5ForCausalLM
++    from .. import DecodeConfig
++
++logger = init_logger(__name__)
++
++
++def _is_decode(metadata: Any, q: int, rows: int) -> bool:
++    """Whether a layer's metadata is a uniform decode of `rows` rows, padding included.
++    Only FULL graphs of uniform batches ask, so q-token rows never are a prompt."""
++    if isinstance(metadata, SparseMQAMetadata):
++        return metadata.prefill is None
++    if isinstance(metadata, DeepseekV32IndexerMetadata):
++        # The indexer may file the q-token rows as short prefills.
++        requests = metadata.num_decodes + metadata.num_prefills
++        tokens = metadata.num_decode_tokens + metadata.num_prefill_tokens
++        return tokens == requests * q == rows
++    if isinstance(metadata, GDNAttentionMetadata):
++        return (
++            not metadata.num_prefills
++            and not metadata.num_decodes
++            and metadata.num_spec_decode_tokens == metadata.num_spec_decodes * q
++        )
++    return False
++
++
++def captured_step(rows: int, query_lens: Sequence[int]) -> Step | None:
++    """The uniform decode step being captured in a FULL CUDA graph, else None."""
++    if not (
++        torch.cuda.is_current_stream_capturing() and is_forward_context_available()
++    ):
++        return None
++    context = get_forward_context()
++    metadata = context.attn_metadata
++    if (
++        context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
++        or not isinstance(metadata, dict)
++        or not metadata
++    ):
++        return None
++    for q in query_lens:
++        if (
++            rows % q == 0
++            and rows <= MAX_REQUESTS * q
++            and all(_is_decode(layer, q, rows) for layer in metadata.values())
++        ):
++            return Step(rows, metadata)
++    return None
++
++
++def target_modules(model: "Mistral5ForCausalLM") -> dict[str, list[nn.Module]]:
++    modules: dict[str, list[nn.Module]] = {"gdp": [], "attention": [], "moe": []}
++    for layer in model.model.layers:
++        is_gdp = isinstance(layer.self_attn, MistralGDPAttention)
++        modules["gdp" if is_gdp else "attention"].append(layer.self_attn)
++        if isinstance(layer.mlp, MistralLatentMoE):
++            modules["moe"].append(layer.mlp)
++    return modules
++
++
++class SpecializedDecode:
++    stage_names = ("gdp", "attention", "moe")
++
++    def __init__(
++        self, model: "Mistral5ForCausalLM", config: "DecodeConfig", stages: Stages
++    ) -> None:
++        self.model = model.model
++        self.q = config.q
++        self.stages = stages
++        self.rows = {n * self.q for n in config.requests}
++
++    def plan(
++        self, positions: torch.Tensor, intermediate_tensors: IntermediateTensors | None
++    ) -> Step | None:
++        """The step to `run`, or None for the stock forward. Reads host state that every
++        TP rank shares."""
++        rows = positions.shape[-1]
++        if intermediate_tensors is not None or rows not in self.rows:
++            return None
++        step = captured_step(rows, (self.q,))
++        if step is not None:
++            logger.debug_once("Specialized decode captures %d target rows.", rows)
++        return step
++
++    def run(
++        self,
++        step: Step,
++        input_ids: torch.Tensor | None,
++        inputs_embeds: torch.Tensor | None,
++    ) -> torch.Tensor:
++        gdp, attention, moe = (
++            self.stages.select(name, step.rows) for name in self.stage_names
++        )
++        model = self.model
++        if inputs_embeds is None:
++            inputs_embeds = model.embed_input_ids(input_ids)
++        if model.residual_in_fp32:
++            inputs_embeds = inputs_embeds.float()
++        streams, results = wide_reads(
++            inputs_embeds.repeat(1, model.num_residual_streams),
++            model.layers[0].input_reads(),
++        )
++
++        def write_and_read(layer, connection, output, reads):
++            partial, replicated = output
++            if not layer.fuse_wide_ar:
++                partial = tensor_model_parallel_all_reduce(partial)
++            return connection.write_and_read(
++                streams, partial, replicated, reads, reduce_update=layer.fuse_wide_ar
++            )
++
++        for layer in model.layers:
++            mixer, *shortcut = (Read(*result) for result in results)
++            is_moe = isinstance(layer.mlp, MistralLatentMoE)
++            started = moe.start(layer.mlp, shortcut[0]) if is_moe else None
++            is_gdp = isinstance(layer.self_attn, MistralGDPAttention)
++            output = SublayerOutput(
++                (gdp if is_gdp else attention)(step, layer.self_attn, mixer)
++            )
++            connection = layer.attention_wide_residual
++            if layer.mlp is not None:
++                streams, (result,) = write_and_read(
++                    layer, connection, output, (layer.ffn_read(),)
++                )
++                ffn = Read(*result)
++                if is_moe:
++                    output = moe(layer.mlp, ffn, started)
++                else:
++                    with unreduced(layer.mlp.w2):
++                        output = SublayerOutput(layer.mlp(ffn.linear_input))
++                connection = layer.ffn_wide_residual
++            streams, results = write_and_read(
++                layer, connection, output, layer.next_wide_reads()
++            )
++        return results[0][0]
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/draft.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/draft.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d4069cfa6a191ade953f7280897b025338e7ff
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/draft.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The MTP draft's executor: `Mistral5MTPModel.forward` of a draft step."""
++
++from typing import TYPE_CHECKING
++
++import torch
++from torch import nn
++
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.logger import init_logger
++
++from ..policy import Stages
++from ..stages import Read, Step
++from .decode import captured_step
++
++if TYPE_CHECKING:
++    from ...mtp import Mistral5MTP
++    from .. import DecodeConfig
++
++logger = init_logger(__name__)
++
++
++def draft_modules(draft: "Mistral5MTP") -> dict[str, list[nn.Module]]:
++    (layer,) = draft.model.layers.values()
++    return {"attention": [layer.self_attn], "moe": [layer.mlp]}
++
++
++class SpecializedDraft:
++    stage_names = ("attention", "moe")
++
++    def __init__(
++        self, draft: "Mistral5MTP", config: "DecodeConfig", stages: Stages
++    ) -> None:
++        self.model = draft.model
++        (self.layer,) = draft.model.layers.values()
++        self.query_lens = (config.q, 1)  # the prefill's, then the later steps'
++        self.stages = stages
++        self.rows = {n * q for n in config.requests for q in self.query_lens}
++
++    def plan(self, positions: torch.Tensor) -> Step | None:
++        """The step to `run`, or None for the stock forward."""
++        rows = positions.shape[-1]
++        if rows not in self.rows:
++            return None
++        step = captured_step(rows, self.query_lens)
++        if step is not None:
++            logger.debug_once("Specialized decode captures %d draft rows.", rows)
++        return step
++
++    def run(
++        self,
++        step: Step,
++        input_ids: torch.Tensor,
++        hidden_states: torch.Tensor,
++        inputs_embeds: torch.Tensor | None,
++    ) -> torch.Tensor:
++        attention, moe = (
++            self.stages.select(name, step.rows) for name in self.stage_names
++        )
++        model, layer, mlp = self.model, self.layer, self.layer.mlp
++
++        def read(normed: torch.Tensor) -> Read:
++            return Read(normed, normed)
++
++        residual = model.project_inputs(input_ids, hidden_states, inputs_embeds)
++        mixer = read(layer.input_layernorm(residual))
++        # The shortcut reads the block input, as the target's blocks do.
++        if layer.has_shortcut:
++            started = moe.start(mlp, read(mlp.shortcut_norm(residual)))
++        x = tensor_model_parallel_all_reduce(attention(step, layer.self_attn, mixer))
++        x, residual = layer.post_attention_layernorm(x, residual)
++        ffn = read(x)
++        if not layer.has_shortcut:
++            started = moe.start(mlp, ffn)
++        shared, routed = moe(mlp, ffn, started)
++        x = routed + tensor_model_parallel_all_reduce(shared)
++        return model.norm(x, residual)[0]
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/model_state.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/model_state.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb2c7150dec939156932df7ae0a1c2df5fbae02c
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/runtime/model_state.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Builds the executors once the target and draft weights are loaded, before memory
++profiling."""
++
++import time
++
++import torch
++from torch import nn
++
++from vllm.config import VllmConfig
++from vllm.logger import init_logger
++from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
++from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
++
++from ..policy import Stages
++from .decode import SpecializedDecode, target_modules
++from .draft import SpecializedDraft, draft_modules
++
++logger = init_logger(__name__)
++
++
++class SpecializedDecodeModelState(MambaHybridModelState):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        model: nn.Module,
++        encoder_cache: EncoderCache | None,
++        device: torch.device,
++    ) -> None:
++        super().__init__(vllm_config, model, encoder_cache, device)
++        target = getattr(model, "language_model", model)
++        draft = target.mtp_draft
++        config = target.specialized_decode_config
++        modules = target_modules(target)
++        for name, extra in draft_modules(draft).items():
++            modules[name] = [*modules.get(name, ()), *extra]
++
++        stages = Stages(config, modules)
++        target.specialized_decode = SpecializedDecode(target, config, stages)
++        draft.specialized_decode = SpecializedDraft(draft, config, stages)
++        rows: dict[str, set[int]] = {name: set() for name in modules}
++        for executor in (target.specialized_decode, draft.specialized_decode):
++            for name in executor.stage_names:
++                rows[name] |= executor.rows
++
++        start = time.perf_counter()
++        with torch.no_grad():
++            stages.prepare(rows)
++        prepared = {name for name, _ in stages.prepared}
++        entries = config.policy.entries.items()
++        logger.info_once(
++            "Specialized decode (%s, TP%d) for CUDA graphs of %s requests prepared in "
++            "%.1f s. Rows and stages, the others are stock: %s.",
++            config.model,
++            config.tp_size,
++            config.requests,
++            time.perf_counter() - start,
++            ", ".join(f"{name} {rows}" for name, rows in entries if name in prepared)
++            or "none",
++        )
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/stages.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/stages.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc32c914e57d85f9190854bb02475e0f0bd5b3d0
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/stages.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The stage interfaces of the Mistral 5 specialized decode.
++
++The executors (`runtime/`) run every decode step as a chain of stages. `stock.py`
++implements each one with the stock modules; `policy.py` names the other
++implementations and the row counts that run them. A stage works with stock
++neighbours on both sides.
++
++Notation: R rows (tokens) of the step, H hidden size (Nano 3072, Flash 5632). The
++linears are MXFP8 on Nano and BF16 on Flash; the routed experts are MXFP4 on both.
++
++    target, per block (R = 4 per request)   draft (R = 4 per request, then 1)
++      moe.start                             (stock input projection and norms)
++      gdp | attention                       moe.start
++      (stock wide-residual write and read)  attention
++      moe | (stock dense FFN)               (stock all-reduce and FFN norm)
++      (stock wide-residual write and read)  moe
++                                            (stock all-reduce and final norm)
++
++TP contract: every sublayer returns this rank's TP-partial sum, and what follows it
++reduces it (at TP1 the partial is the result). `SublayerOutput.replicated` is already
++reduced and is added after the reduction.
++
++Stages run inside a CUDA graph capture: no host reads of GPU values, no compiles or
++persistent allocations outside `prepare`, and only decisions that every TP rank makes
++alike.
++"""
++
++from abc import ABC, abstractmethod
++from collections.abc import Sequence
++from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
++
++import torch
++from torch import nn
++
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
++
++if TYPE_CHECKING:
++    from ..gdp import MistralGDPAttention
++    from ..moe import MistralLatentMoE
++    from ..sparse_mqa import MistralSparseMQAAttention
++    from . import DecodeConfig
++
++
++class SublayerOutput(NamedTuple):
++    partial: torch.Tensor  # [R, H] BF16, TP-partial
++    replicated: torch.Tensor | None = None  # [R, H] BF16, alike on every rank
++
++
++class Read(NamedTuple):
++    """One normalized read, the input of a sublayer."""
++
++    # [R, H] BF16; None if the read asked for MXFP8 only (`store_normed=False`).
++    normed: torch.Tensor | None
++    # What the read's `linear` takes: MXFP8 (E4M3 [R, H] and E8M0 scales in the
++    # F8_128x4 layout) if it is an MXFP8 linear, else `normed`.
++    linear_input: torch.Tensor | QuantizedActivation
++
++
++class Step(NamedTuple):
++    """A planned step. Its fields are host state that every TP rank shares."""
++
++    # R at the start of the step, with the graph's padding. Not a request count: a draft
++    # step has 4 rows or 1 per request.
++    rows: int
++    metadata: dict[str, Any]  # attention metadata by layer name
++
++
++class Stage(ABC):
++    """One implementation of one stage, for every module that runs it in the target
++    and the draft, so that kernels compile once."""
++
++    name: ClassVar[str]
++
++    def __init__(self, modules: Sequence[nn.Module], config: "DecodeConfig") -> None:
++        """`modules`: every module the executors will call the stage with, the target's
++        first. Weights are loaded and processed."""
++        self.modules = modules
++        self.config = config
++
++    @classmethod
++    def unsupported(cls, modules: Sequence[nn.Module]) -> str | None:
++        """What this implementation needs and lacks here, None if it can run. Every TP
++        rank answers alike."""
++        return None
++
++    def supports(self, rows: int) -> bool:
++        """Whether this implementation runs `rows` rows; the stock one does if not."""
++        return True
++
++    def prepare(self, rows: Sequence[int]) -> None:  # noqa: B027
++        """Compile and allocate for `rows` (the captured row counts that the policy
++        gives this implementation), before memory profiling. The only place that may
++        compile. It may move weights, so it runs before any capture. Collective over the
++        TP group if the stage is."""
++
++
++class GdpStage(Stage):
++    """wqkv_gate, conv, decay / beta, delta rule, output norm and gate, o_proj."""
++
++    name = "gdp"
++
++    @abstractmethod
++    def __call__(
++        self, step: Step, attn: "MistralGDPAttention", read: Read
++    ) -> torch.Tensor:
++        """`read.linear_input` feeds wqkv_gate. Updates the conv and recurrent states.
++        Returns the partial [R, H] BF16."""
++
++
++class AttentionStage(Stage):
++    """The DSA indexer, qkv_proj, KV-cache write, sparse MQA and o_proj."""
++
++    name = "attention"
++
++    @abstractmethod
++    def __call__(
++        self, step: Step, attn: "MistralSparseMQAAttention", read: Read
++    ) -> torch.Tensor:
++        """`read.normed` feeds the indexer and `read.linear_input` qkv_proj. Returns the
++        partial [R, H] BF16."""
++
++
++class MoeStage(Stage):
++    """Router, latent down-projection, routed experts, latent norm, up-projection and
++    the shared experts."""
++
++    name = "moe"
++
++    def start(self, mlp: "MistralLatentMoE", shortcut: Read) -> Any:
++        """Called as soon as the shortcut read is there, before the block's GDP or
++        attention, so the routed branch may run beside them. `shortcut.normed` feeds the
++        router and `shortcut.linear_input` the down-projection. Returns `started`."""
++        return shortcut
++
++    @abstractmethod
++    def __call__(
++        self, mlp: "MistralLatentMoE", ffn: Read, started: Any
++    ) -> SublayerOutput:
++        """`ffn.linear_input` feeds shared_experts.w1. Returns the shared experts'
++        partial and the routed experts' replicated output (their latent output is
++        reduced inside the stage)."""
++
++
++STAGES: tuple[type[Stage], ...] = (GdpStage, AttentionStage, MoeStage)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/stock.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/stock.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..18d85c25de5d4a9c1e8116462a92c20708837f31
+--- /dev/null
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/stock.py
+@@ -0,0 +1,47 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Every stage on the stock modules: the ops of the stock forward, in its order."""
++
++from collections.abc import Generator
++from contextlib import contextmanager
++
++from vllm.model_executor.layers.linear import RowParallelLinear
++
++from . import stages
++from .stages import SublayerOutput
++
++
++@contextmanager
++def unreduced(linear: RowParallelLinear) -> Generator[None]:
++    """Leave the output of `linear` TP-partial."""
++    reduce_results = linear.reduce_results
++    linear.reduce_results = False
++    try:
++        yield
++    finally:
++        linear.reduce_results = reduce_results
++
++
++class Gdp(stages.GdpStage):
++    def __call__(self, step, attn, read):
++        with unreduced(attn.o_proj):
++            # GDP reads no positions.
++            return attn(None, read.normed, qkv_gate_input=read.linear_input)
++
++
++class Attention(stages.AttentionStage):
++    def __call__(self, step, attn, read):
++        with unreduced(attn.o_proj):
++            return attn(read.linear_input, normed_hidden_states=read.normed)
++
++
++class Moe(stages.MoeStage):
++    def __call__(self, mlp, ffn, started):
++        with unreduced(mlp.shared_experts.w2):
++            routed, shared = mlp(ffn.linear_input, started.normed, started.linear_input)
++        return SublayerOutput(shared, routed)
++
++
++STOCK: dict[str, type[stages.Stage]] = {
++    stage.name: stage for stage in (Gdp, Attention, Moe)
++}

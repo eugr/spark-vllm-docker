@@ -1,0 +1,250 @@
+Subject: [PATCH] [PR #76062] [Model] Enable EPLB for Mistral 5 with MTP
+Upstream-PR: https://github.com/vllm-project/vllm/pull/76062
+Upstream-Commit: 16d0670fb29bd09616136fecc8f387beedcb4d5a
+Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+
+diff --git a/tests/models/mistral/test_mistral5.py b/tests/models/mistral/test_mistral5.py
+index adc70c8af4fc226e33e50dc30327ea30c73240fc..4df95661ed6fd1261c7c173e744ed4d1488fc756 100644
+--- a/tests/models/mistral/test_mistral5.py
++++ b/tests/models/mistral/test_mistral5.py
+@@ -3,6 +3,8 @@
+ """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
+
+ import copy
++import json
++from contextlib import nullcontext
+ from types import SimpleNamespace
+ from typing import Any
+
+@@ -980,7 +982,79 @@ def test_mistral5_humming_clamped_relu2_activation():
+     assert "__float2bfloat16_rn((16.0f) * tanhf(a / (16.0f)))" in act["activation_impl"]
+
+
+-def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
++@pytest.mark.parametrize(
++    ("enable_eplb", "redundant", "replicas"),
++    [(False, 2, 0), (True, 0, 0), (True, 2, 2)],
++)
++def test_mistral5_eplb_router_and_replicas(
++    default_vllm_config, dist_init, tmp_path, enable_eplb, redundant, replicas
++):
++    from vllm.config import ModelConfig
++    from vllm.distributed.eplb.eplb_state import EplbState
++    from vllm.model_executor.layers.quantization.online.requantization import (
++        skip_checkpoint_backend_selection,
++    )
++    from vllm.models.mistral.mistral5.nvidia.model import Mistral5ForCausalLM
++
++    params = _mistral5_flash_params(with_vision=False)
++    params.update(
++        dim=128,
++        vocab_size=128,
++        hybrid_layer_pattern="ME",
++        n_layers=2,
++        dtype="bfloat16",
++        max_position_embeddings=1024,
++        max_seq_len=1024,
++    )
++    params["gdp"].update(n_qk_heads=1, n_v_heads=1)
++    params["moe"].update(
++        num_experts=4,
++        num_experts_per_tok=2,
++        expert_hidden_dim=128,
++        expert_latent_dim=128,
++    )
++    params.pop("dsa")
++    # Supply the packed weights config directly without probing platform support.
++    params.pop("converted")
++    (tmp_path / "params.json").write_text(json.dumps(params))
++    default_vllm_config.model_config = ModelConfig(
++        model=str(tmp_path), config_format="mistral", skip_tokenizer_init=True
++    )
++    default_vllm_config.quant_config = Mistral5QuantConfig(mxfp8_linears=False)
++    parallel_config = default_vllm_config.parallel_config
++    parallel_config.enable_eplb = enable_eplb
++    # The draft disables EPLB while the target's replica count is still set.
++    parallel_config.eplb_config.num_redundant_experts = redundant
++
++    with skip_checkpoint_backend_selection():
++        model = Mistral5ForCausalLM(vllm_config=default_vllm_config)
++
++    (layer,) = model.moe_layers
++    assert (layer.eplb_state is not None) is enable_eplb
++    assert model.num_logical_experts == 4
++    assert model.num_physical_experts == 4 + replicas
++    assert model.num_redundant_experts == replicas
++    if replicas:
++        weights = layer.routed_experts.w13_weight
++        packed = torch.ones_like(weights[0])
++        model.load_weights([("layers.1.experts.0.w1.weight", packed)])
++        assert torch.equal(weights[4], packed)
++
++        parallel_config.eplb_config.rebalance = False
++        state = EplbState(parallel_config, torch.device("cpu"))
++        state.add_model(model, default_vllm_config.model_config)
++        assert layer.eplb_state.logical_replica_count.tolist() == [2, 2, 1, 1]
++
++
++@pytest.mark.parametrize(
++    ("enable_eplb", "fail_init"), [(False, False), (True, False), (True, True)]
++)
++def test_mistral5_mtp_config_overrides(
++    monkeypatch: pytest.MonkeyPatch,
++    default_vllm_config,
++    enable_eplb: bool,
++    fail_init: bool,
++):
+     from vllm.models.mistral.mistral5.nvidia import mtp as mtp_mod
+     from vllm.models.mistral.mistral5.nvidia.indexer import (
+         _max_prefill_buffer_size,
+@@ -1005,15 +1079,14 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
+         hf_config=draft_hf,
+         hf_text_config=draft_hf,
+     )
+-    vllm_config = SimpleNamespace(
+-        model_config=target_model_config,
+-        quant_config=None,
+-        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+-        speculative_config=SimpleNamespace(
+-            draft_model_config=draft_model_config,
+-            draft_load_config=None,
+-        ),
+-        load_config=SimpleNamespace(load_format="auto"),
++    target_quant_config = Mistral5QuantConfig(mxfp8_linears=False)
++    vllm_config = default_vllm_config
++    vllm_config.model_config = target_model_config
++    vllm_config.quant_config = target_quant_config
++    vllm_config.parallel_config.enable_eplb = enable_eplb
++    vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
++    vllm_config.speculative_config = SimpleNamespace(
++        draft_model_config=draft_model_config
+     )
+
+     observed: dict[str, int] = {}
+@@ -1021,11 +1094,15 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
+     class _DummyMTPModel(torch.nn.Module):
+         def __init__(self, *, vllm_config: Any, **_kwargs: Any) -> None:
+             super().__init__()
++            assert vllm_config.parallel_config.enable_eplb is False
++            assert vllm_config.quant_config is None
+             observed["max_model_len"] = vllm_config.model_config.max_model_len
+             observed["workspace_rows"] = _prefill_workspace_rows(vllm_config)
+             observed["indexer_buf"] = _max_prefill_buffer_size(
+                 vllm_config, 132, torch.uint8
+             )
++            if fail_init:
++                raise RuntimeError("draft init failed")
+
+     monkeypatch.setattr(mtp_mod, "Mistral5MTPModel", _DummyMTPModel)
+     monkeypatch.setattr(mtp_mod, "get_draft_quant_config", lambda _cfg: None)
+@@ -1036,11 +1113,18 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
+         mtp_mod, "LogitsProcessor", lambda *_a, **_kw: torch.nn.Identity()
+     )
+
+-    mtp_mod.Mistral5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
++    with (
++        pytest.raises(RuntimeError, match="draft init failed")
++        if fail_init
++        else nullcontext()
++    ):
++        mtp_mod.Mistral5MTP(vllm_config=vllm_config)
+
+     assert observed["max_model_len"] == 1_048_576
+     assert observed["workspace_rows"] == 1_048_576 * 2
+     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
++    assert vllm_config.parallel_config.enable_eplb is enable_eplb
++    assert vllm_config.quant_config is target_quant_config
+     assert vllm_config.model_config is target_model_config
+     assert draft_model_config.max_model_len == 128_000
+
+diff --git a/vllm/models/mistral/mistral5/nvidia/model.py b/vllm/models/mistral/mistral5/nvidia/model.py
+index 0cbbdf192de9f04ad835b9d1ad28662c6f4b2126..5efc35a9664a7727ff383f20e31274e6ca9e730b 100644
+--- a/vllm/models/mistral/mistral5/nvidia/model.py
++++ b/vllm/models/mistral/mistral5/nvidia/model.py
+@@ -813,19 +813,13 @@ class Mistral5ForCausalLM(
+         self.num_shared_experts = int(getattr(self.config, "n_shared_experts", 0))
+         if example_moe is not None:
+             moe_cfg = example_moe.experts.moe_config
+-            num_experts = int(getattr(self.config, "n_routed_experts", 0))
+-            redundant = int(
+-                getattr(
+-                    example_moe.experts.expert_map_manager,
+-                    "num_redundant_experts",
+-                    0,
+-                )
+-            )
+-            self.num_routed_experts = num_experts
+-            self.num_logical_experts = num_experts
++            self.num_routed_experts = moe_cfg.num_logical_experts
++            self.num_logical_experts = moe_cfg.num_logical_experts
+             self.num_physical_experts = moe_cfg.num_experts
+             self.num_local_physical_experts = moe_cfg.num_local_experts
+-            self.num_redundant_experts = redundant
++            self.num_redundant_experts = (
++                moe_cfg.num_experts - moe_cfg.num_logical_experts
++            )
+         else:
+             self.num_routed_experts = 0
+             self.num_logical_experts = 0
+@@ -866,7 +860,6 @@ class Mistral5ForCausalLM(
+         for layer in self.moe_layers:
+             layer.moe_config.num_local_experts = num_local_physical_experts
+             layer.moe_config.num_experts = num_physical_experts
+-            layer.expert_map_manager.num_redundant_experts = self.num_redundant_experts
+             layer.update_expert_map()
+
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+diff --git a/vllm/models/mistral/mistral5/nvidia/moe.py b/vllm/models/mistral/mistral5/nvidia/moe.py
+index 3ecd9ccfd2f24fac0b9ecfcea4d14279efbf4c41..080b8110acc6f80b6e3ca2edd89e03251a46c798 100644
+--- a/vllm/models/mistral/mistral5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral5/nvidia/moe.py
+@@ -248,6 +248,7 @@ class MistralLatentMoE(nn.Module):
+     ) -> None:
+         super().__init__()
+         quant_config = vllm_config.quant_config
++        parallel_config = vllm_config.parallel_config
+         hidden_size = config.hidden_size
+         latent_size = config.moe_latent_size
+         num_experts = config.n_routed_experts
+@@ -327,6 +328,12 @@ class MistralLatentMoE(nn.Module):
+             routed_scaling_factor=routed_scale,
+             e_score_correction_bias=score_bias,
+             custom_routing_function=routing_function,
++            enable_eplb=parallel_config.enable_eplb,
++            num_redundant_experts=(
++                parallel_config.eplb_config.num_redundant_experts
++                if parallel_config.enable_eplb
++                else 0
++            ),
+             activation=MoEActivation.CLAMPED_RELU2_NO_MUL.value,
+             activation_clamped_relu2_limit=clamp_scale,
+             ckpt_names=("w1", "w2", None),
+diff --git a/vllm/models/mistral/mistral5/nvidia/mtp.py b/vllm/models/mistral/mistral5/nvidia/mtp.py
+index e9c0df0ab2a9fe4161a555c564095e13e23ad12a..67f5713b3b2204756436766dad3cce8a5878b680 100644
+--- a/vllm/models/mistral/mistral5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral5/nvidia/mtp.py
+@@ -319,6 +319,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+
+         target_model_config = vllm_config.model_config
+         target_quant_config = vllm_config.quant_config
++        target_enable_eplb = vllm_config.parallel_config.enable_eplb
+         layer_offset = target_model_config.get_total_num_hidden_layers()
+
+         draft_model_config = copy.copy(speculative_config.draft_model_config)
+@@ -339,6 +340,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+
+         vllm_config.model_config = draft_model_config
+         vllm_config.quant_config = draft_quant_config
++        # Only the target registers its MoE layers with EPLB.
++        vllm_config.parallel_config.enable_eplb = False
+         try:
+             self.model = Mistral5MTPModel(
+                 vllm_config=vllm_config,
+@@ -349,6 +352,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         finally:
+             vllm_config.model_config = target_model_config
+             vllm_config.quant_config = target_quant_config
++            vllm_config.parallel_config.enable_eplb = target_enable_eplb
+
+         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+         self.lm_head = ParallelLMHead(

@@ -454,6 +454,57 @@ class PatchSeriesTests(unittest.TestCase):
                 actions = ("create", "offload") if expected == "offload" else ("create",)
                 self.assertEqual(events, [(action, i) for i in range(2) for action in actions])
 
+    def test_module_list_hook_respects_uva_filter_and_deferred_builders(self):
+        try:
+            import torch.nn as nn
+            from torch.nn.modules.module import register_module_module_registration_hook
+        except ImportError:
+            self.skipTest("Module registration checks require torch")
+
+        _, updated = self.apply_upstream_excerpt(
+            "34-pr74505.patch", "vllm/model_executor/model_loader/utils.py",
+            "module_list_loader_upstream.py", ("+def offload_module_list_items()",),
+        )
+        calls = []
+
+        class UVAOffloader:
+            cpu_offload_bytes = 0
+            cpu_offload_params = {"weight"}
+            uva_offloading = True
+
+            def _maybe_offload_to_cpu(self, module, prefix, fallback_devices):
+                calls.append((module, prefix, fallback_devices))
+                self.cpu_offload_bytes += module.weight.nbytes
+
+        offloader = UVAOffloader()
+        deferred = Mock(return_value=False)
+        modules = {
+            "vllm.model_executor.offloader": SimpleNamespace(
+                UVAOffloader=UVAOffloader, get_offloader=lambda: offloader,
+            ),
+            "vllm.model_executor.offloader.uva": SimpleNamespace(
+                module_list_offload_deferred=deferred,
+            ),
+        }
+        namespace = dict(nn=nn, contextmanager=contextmanager, logger=Mock(), format_gib=str,
+                         register_module_module_registration_hook=register_module_module_registration_hook)
+        exec(updated, namespace)
+        hook = namespace["offload_module_list_items"]
+        with patch.dict("sys.modules", modules):
+            with hook():
+                layer = nn.Linear(2, 2)
+                nn.ModuleList([layer, nn.Linear(2, 2, device="meta")])
+                deferred.return_value = True
+                nn.ModuleList([nn.Linear(2, 2)])
+                deferred.return_value = False
+            for enabled, params in [(False, {"weight"}), (True, set())]:
+                offloader.uva_offloading = enabled
+                offloader.cpu_offload_params = params
+                with hook():
+                    nn.ModuleList([nn.Linear(2, 2)])
+            nn.ModuleList([nn.Linear(2, 2)])
+        self.assertEqual(calls, [(layer, "", {})])
+
     def test_adaptive_mtp_preserves_upstream_module_and_prefix_cache_tests(self):
         upstream, updated = self.apply_upstream_excerpt(
             "04-pr60068.patch", "tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py",

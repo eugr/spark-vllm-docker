@@ -1,0 +1,304 @@
+Subject: [PATCH] [PR #78318] [Perf][Mistral5] Reduce FP8 indexer padding for long prefill on SM12x
+Upstream-PR: https://github.com/vllm-project/vllm/pull/78318
+Upstream-Commit: f4a7a40756c6b8143f067e14b3cd2682c25d3a1a
+Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+
+diff --git a/tests/model_executor/layers/test_mla_short_prefill_indexer.py b/tests/model_executor/layers/test_mla_short_prefill_indexer.py
+index fad374ad48cbded946decb0b8d42f050cbc11e59..488651f4c9059994dec4a7c2347d55a7a50416b1 100644
+--- a/tests/model_executor/layers/test_mla_short_prefill_indexer.py
++++ b/tests/model_executor/layers/test_mla_short_prefill_indexer.py
+@@ -11,6 +11,7 @@ import torch
+ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+ import vllm.models.deepseek_v32.attention as deepseek_attention
+ from vllm.config import CUDAGraphMode
++from vllm.forward_context import ForwardContext, override_forward_context
+ from vllm.model_executor.layers.attention.mla_attention import (
+     MLAAttention,
+ )
+@@ -178,16 +179,11 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
+
+     observed: dict[str, object] = {}
+
+-    monkeypatch.setattr(
+-        sparse_indexer,
+-        "get_forward_context",
+-        lambda: SimpleNamespace(
+-            attn_metadata={
+-                INDEXER_LAYER: indexer_metadata,
+-                MLA_LAYER: mla_metadata,
+-            },
+-            cudagraph_runtime_mode=runtime_mode,
+-        ),
++    context = ForwardContext(
++        no_compile_layers={},
++        attn_metadata={INDEXER_LAYER: indexer_metadata, MLA_LAYER: mla_metadata},
++        slot_mapping={INDEXER_LAYER: slot_mapping},
++        cudagraph_runtime_mode=runtime_mode,
+     )
+     monkeypatch.setattr(
+         sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
+@@ -227,6 +223,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
+     k = torch.arange(28, dtype=torch.float32).reshape(7, 4)
+     topk_indices = torch.full((7, 2048), 17, dtype=torch.int32)
+
++    @override_forward_context(context)
+     def run_indexer():
+         assert DeepseekV32Attention.supports_dense_mha_prefill
+         return sparse_indexer.sparse_attn_indexer(
+@@ -1444,7 +1441,6 @@ def test_candidate_indexer_matches_dense(
+         create_vllm_config,
+     )
+     from vllm.config import SpeculativeConfig, set_current_vllm_config
+-    from vllm.forward_context import ForwardContext, override_forward_context
+     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
+         CandidateIndexer,
+diff --git a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
+index 99e51020fac904f1656a2f3d4d2bc4a110c0f37e..3fc3974de5e2e2303337bc03cce0070c550197ea 100644
+--- a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
++++ b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
+@@ -737,6 +737,21 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
+     torch.testing.assert_close(valid_slots, expected)
+
+
++@pytest.mark.parametrize(
++    "keys, expected_rows", [(32900, 4064), (190080, 704), (253440, 528)]
++)
++def test_indexer_prefill_budget_includes_padded_mqa_logits(keys, expected_rows):
++    """The FP32 allocation includes both row tiles and the 1024-byte stride."""
++    budget = 512 * 2**20
++    split = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks
++    args = (torch.tensor([keys]), torch.tensor([7040]), keys, budget)
++    chunks = split(*args, prefill_mqa_heads=16)
++    assert [rows for _, rows in chunks] == [
++        slice(i, min(i + expected_rows, 7040)) for i in range(0, 7040, expected_rows)
++    ]
++    assert split(*args)[0][1].stop == budget // (4 * keys)
++
++
+ @pytest.mark.parametrize("compress_ratio", [1, 4])
+ @pytest.mark.parametrize("pcp,dcp", [(1, 1), (4, 1), (1, 4), (4, 4)])
+ def test_indexer_prefill_budget_matches_compressed_workspace(
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index de22c139d7543acb3c820cff55d550ad1cb16b73..073e07375951e66dc3c064980be885a765d978db 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -79,6 +79,7 @@ from vllm.utils.torch_utils import (
+     direct_register_custom_op,
+ )
+ from vllm.v1.attention.backends.mla.indexer import (
++    MIN_PACKED_MQA_KEYS,
+     DeepSeekV32IndexerDecodeMetadata,
+     DeepseekV32IndexerMetadata,
+     dense_logits_rows,
+@@ -860,6 +861,11 @@ def sparse_attn_indexer(
+         prefill_chunks = prefill_metadata.chunks
+         prefill_kv_cache = kv_cache
+         prefill_dcp_world_size = dcp_world_size
++        prefill_heads = getattr(
++            forward_context.no_compile_layers.get(k_cache_prefix),
++            "prefill_mqa_heads",
++            None,
++        )
+         indices = prefill_metadata.shardq_gather_indices
+         if dcp_world_size > 1 and (
+             dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
+@@ -968,7 +974,9 @@ def sparse_attn_indexer(
+             # cu_seqlen_ks[i]. None means every row starts at column zero.
+             row_starts: torch.Tensor | None = None
+             # Rows per dense logits call under the logits budget.
+-            dense_rows = dense_logits_rows(chunk.max_seqlen_k)
++            dense_rows = dense_logits_rows(
++                chunk.max_seqlen_k, prefill_mqa_heads=prefill_heads
++            )
+             use_deep_select = False
+             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
+                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
+@@ -1083,8 +1091,17 @@ def sparse_attn_indexer(
+                             logits_dtype,
+                         )
+                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
++                        q_rows = q_slice_cast[rows]
++                        if (
++                            prefill_heads is not None
++                            and chunk.max_seqlen_k >= MIN_PACKED_MQA_KEYS
++                        ):
++                            q_rows = q_rows[:, :prefill_heads].contiguous()
++                            chunk_weights = chunk_weights[
++                                :, :prefill_heads
++                            ].contiguous()
+                         logits = fp8_fp4_mqa_logits(
+-                            (q_slice_cast[rows], q_scale_rows),
++                            (q_rows, q_scale_rows),
+                             (k_quant_cast, k_scale_cast),
+                             chunk_weights,
+                             cu_seqlen_ks[rows],
+diff --git a/vllm/models/deepseek_v4/cpu/cpu_mla.py b/vllm/models/deepseek_v4/cpu/cpu_mla.py
+index 9927bf55677c44d1790e273b2a496ecaeebaf116..218faa0c6563d8e45ca22db49f537fee173e6598 100644
+--- a/vllm/models/deepseek_v4/cpu/cpu_mla.py
++++ b/vllm/models/deepseek_v4/cpu/cpu_mla.py
+@@ -90,6 +90,7 @@ class DeepseekV4CPUIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         max_logits_bytes: int,
+         request_offset: int = 0,
+         fused_mqa_topk_eligible: bool = False,
++        prefill_mqa_heads: int | None = None,
+     ) -> list[tuple[slice, slice]]:
+         # workspace_size/max_logits_bytes/fused_mqa_topk_eligible are unused: no
+         # flat-gather workspace or dense M*N buffer is allocated.
+diff --git a/vllm/models/mistral/mistral5/nvidia/indexer.py b/vllm/models/mistral/mistral5/nvidia/indexer.py
+index b721b013c4f8b5a4debea20346f7cd4871dea7e5..45409e7a7a4e4f841398ea8e1d8f735520a06b0c 100644
+--- a/vllm/models/mistral/mistral5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral5/nvidia/indexer.py
+@@ -30,7 +30,11 @@ from vllm.models.kimi_k3.common.dsa_cache import (
+ from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+-from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
++from vllm.utils.deep_gemm import (
++    _import_deep_gemm,
++    is_deep_gemm_supported,
++    mqa_logits_use_mx_scales,
++)
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+     LayerNameType,
+@@ -48,8 +52,7 @@ from vllm.v1.kv_cache_interface import (
+     SparseCacheRole,
+ )
+
+-# DeepGEMM instantiates its MQA-logits kernels only for these indexer head
+-# counts (`csrc/apis/attention.hpp` asserts num_heads == 32 or 64).
++# Portable head counts for DeepGEMM, including the paged decode path.
+ _DEEP_GEMM_MQA_LOGITS_NUM_HEADS = (32, 64)
+
+ DEFAULT_DSA_FP8_INDEXER_Q_AMAX_FLOOR = 1e-10
+@@ -531,6 +534,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
+         self_addressed: bool = True,
+     ) -> None:
+         super().__init__()
++        self.prefill_mqa_heads: int | None = None
+         self.self_addressed = self_addressed
+         self.kv_cache = torch.tensor([], dtype=dtype)
+         self.head_dim = head_dim
+@@ -568,7 +572,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
+
+
+ class Mistral5Indexer(nn.Module):
+-    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, 8 heads padded to 32)."""
++    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, padded FP8 heads)."""
+
+     quant_block_size = 128
+
+@@ -638,6 +642,19 @@ class Mistral5Indexer(nn.Module):
+             prefix=f"{prefix}.k_cache",
+             self_addressed=True,
+         )
++        # SM12x DeepGEMM accepts 16 heads. Nano has four live heads, and
++        # the fused quantizer zeroes the remaining query and weight columns.
++        if (
++            self.use_fused_fp8
++            and self.n_heads == 4
++            and self.n_heads_padded == 32
++            and self.topk_tokens == 2048
++            and vllm_config.parallel_config.tensor_parallel_size == 1
++            and current_platform.is_device_capability_family(120)
++            and getattr(_import_deep_gemm(), "__name__", None)
++            == "vllm.third_party.deep_gemm"
++        ):
++            self.k_cache.prefill_mqa_heads = 16
+         max_total_seq_len = _max_prefill_buffer_size(
+             vllm_config, cache_head_dim, cache_dtype
+         )
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 5d870f7c27cf710991b2d83a89f34f509cb7bbf2..409aabd0d58338cfe42298b3442a0796d590b420 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -33,7 +33,7 @@ from vllm.utils.deep_gemm import (
+     has_deep_gemm,
+     native_next_n_supported,
+ )
+-from vllm.utils.math_utils import round_down
++from vllm.utils.math_utils import round_down, round_up
+ from vllm.utils.platform_utils import num_compute_units
+ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+ from vllm.v1.attention.backend import (
+@@ -932,7 +932,16 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
+     return max_model_len * (576 * 2 // 132) * factor
+
+
+-def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
++# Only long KV spans amortize packing a narrower DeepGEMM input.
++MIN_PACKED_MQA_KEYS = 32768
++
++
++def dense_logits_rows(
++    max_seqlen_k: int,
++    max_logits_bytes: int | None = None,
++    *,
++    prefill_mqa_heads: int | None = None,
++) -> int:
+     """Query rows per dense MQA-logits call whose fp32 [rows, max_seqlen_k]
+     logits fit max_logits_bytes (default: VLLM_SPARSE_INDEXER_MAX_LOGITS_MB).
+
+@@ -942,6 +951,12 @@ def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) ->
+     """
+     if max_logits_bytes is None:
+         max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
++    if prefill_mqa_heads is not None and max_seqlen_k >= MIN_PACKED_MQA_KEYS:
++        # SM12x DeepGEMM allocates whole 128 token-head tiles and rounds
++        # each FP32 logits row up to a 1024-byte stride before narrowing.
++        stride = round_up(max_seqlen_k, 256)
++        rows = max_logits_bytes // (4 * stride)
++        return max(1, round_down(rows, 128 // prefill_mqa_heads))
+     return max(1, max_logits_bytes // (4 * max(1, max_seqlen_k)))
+
+
+@@ -1060,6 +1075,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+         layers = [context.get(name) for name in self.layer_names]
+         use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
+         self.use_shardq = self.dcp_world_size == 1 and use_shardq
++        self.prefill_mqa_heads = next(
++            filter(None, (getattr(m, "prefill_mqa_heads", None) for m in layers)), None
++        )
+         # KV compression (DeepseekV4). Default to 1 for no compression.
+         self.compress_ratio = 1
+         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
+@@ -1467,6 +1485,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+         max_logits_bytes: int,
+         request_offset: int = 0,
+         fused_mqa_topk_eligible: bool = False,
++        prefill_mqa_heads: int | None = None,
+     ) -> list[tuple[slice, slice]]:
+         """Split this step's prefill requests into chunks, respecting:
+         - N constraint: total_seq_lens <= workspace_size (existing O(N)
+@@ -1524,7 +1543,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+
+             req_slice = slice(start + request_offset, end + request_offset)
+             max_q = (
+-                dense_logits_rows(chunk_n, max_logits_bytes)
++                dense_logits_rows(
++                    chunk_n, max_logits_bytes, prefill_mqa_heads=prefill_mqa_heads
++                )
+                 if chunk_n > 0
+                 else max(1, chunk_m)
+             )
+@@ -1692,6 +1713,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+                     max_logits_bytes,
+                     request_offset=num_decodes,
+                     fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
++                    prefill_mqa_heads=self.prefill_mqa_heads,
+                 )
+
+             chunks = []
+diff --git a/vllm/v1/attention/backends/mla/rocm_paged_mxfp4_indexer.py b/vllm/v1/attention/backends/mla/rocm_paged_mxfp4_indexer.py
+index 53bb9da88ed5762b8b8ed0abc230018b61239abc..83b21c8de86971a381f4f32fcbb7d40ecda2cfb1 100644
+--- a/vllm/v1/attention/backends/mla/rocm_paged_mxfp4_indexer.py
++++ b/vllm/v1/attention/backends/mla/rocm_paged_mxfp4_indexer.py
+@@ -473,6 +473,7 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+         max_logits_bytes: int,
+         request_offset: int = 0,
+         fused_mqa_topk_eligible: bool = False,
++        prefill_mqa_heads: int | None = None,
+     ) -> list[tuple[slice, slice]]:
+         return split_prefill_chunks(
+             compressed_seq_lens_cpu,
