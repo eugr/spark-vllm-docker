@@ -2,12 +2,14 @@
 """Ring discovery and distribution tests; all hosts and network tools are mocked."""
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -160,13 +162,17 @@ if tool == "docker":
         else:
             print(pathlib.Path(os.environ["TOPOLOGY_TEST_IMAGE"]).read_text())
     elif args[0] == "save":
-        pathlib.Path(args[args.index("-o") + 1]).write_bytes(b"mock image stream")
+        archive = pathlib.Path(os.environ["TOPOLOGY_TEST_ARCHIVE"])
+        pathlib.Path(args[args.index("-o") + 1]).write_bytes(archive.read_bytes())
 elif tool == "ssh" and "docker image inspect" in args[-1]:
     if "--format" in args[-1]:
         print("sha256:old" if "-F" in args else "sha256:current")
     else:
         image = json.loads(pathlib.Path(os.environ["TOPOLOGY_TEST_IMAGE"]).read_text())
-        image[0]["Config"]["Cmd"] = ["different-runtime"]
+        # Initial inspection resolves the old ID. After docker load the
+        # destination tag must resolve to the newly copied content.
+        if args[-1].endswith(" sha256:old"):
+            image[0]["Config"]["Cmd"] = ["different-runtime"]
         print(json.dumps(image))
 elif tool == "ssh" and args[-1].startswith("docker ps"):
     sys.exit(1)
@@ -183,7 +189,19 @@ class IntegrationTests(unittest.TestCase):
         for name in ("autodiscover.sh", "build-and-copy.sh", "hf-download.sh", "hf-cache.py", "cluster_topology.py", "launch-cluster.sh"):
             shutil.copy2(ROOT / name, self.root / name)
         (self.root / "docker").mkdir()
-        shutil.copy2(ROOT / "docker/image_identity.py", self.root / "docker/image_identity.py")
+        for name in ("image_identity.py", "image_archive.py"):
+            shutil.copy2(ROOT / "docker" / name, self.root / "docker" / name)
+        self.archive = self.root / "image.tar"
+        config_data = {"os": "linux", "architecture": "arm64",
+                       "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "1" * 64]}}
+        manifest = [{"Config": "config.json", "Layers": ["layer.tar"]}]
+        with tarfile.open(self.archive, "w") as archive:
+            for name, data in (("manifest.json", json.dumps(manifest).encode()),
+                               ("config.json", json.dumps(config_data).encode()),
+                               ("layer.tar", b"layer contents")):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for tool in ("ssh", "docker", "rsync", "uvx", "sleep"):
@@ -195,6 +213,7 @@ class IntegrationTests(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                     "TOPOLOGY_TEST_LOG": str(self.log), "HF_HOME": str(self.root / "cache"), "USER": "fixture",
+                    "TOPOLOGY_TEST_ARCHIVE": str(self.archive),
                     "TOPOLOGY_TEST_IMAGE": str(ROOT / "tests/fixtures/image-identity/classic.json")}
         for key in list(self.env):
             if key.startswith("DOTENV_") or key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
@@ -220,11 +239,12 @@ class IntegrationTests(unittest.TestCase):
     def test_image_inspection_and_stream_use_same_routes(self):
         self.run_script("build-and-copy.sh", "--config", str(self.config), "--no-build", "-c", "--copy-parallel")
         calls = [call for call in self.calls() if call["tool"] == "ssh"]
-        self.assertEqual(len(calls), 9)
+        self.assertEqual(len(calls), 12)
         for call in calls:
             self.assert_route(call)
         self.assertEqual({call["args"][-2] for call in calls}, set(ORDER[1:]))
-        self.assertEqual([call["bytes"] for call in calls if "bytes" in call], [17] * 3)
+        self.assertEqual([call["bytes"] for call in calls if "bytes" in call],
+                         [self.archive.stat().st_size] * 3)
 
     def test_model_permissions_and_rsync_use_same_routes(self):
         self.run_script("hf-download.sh", "--config", str(self.config), "org/model", "-c", "--copy-parallel")
@@ -251,11 +271,12 @@ class IntegrationTests(unittest.TestCase):
                     permissions = [call for call in calls if call["tool"] == "ssh" and call not in inspections + streams]
                     copies = [call for call in calls if call["tool"] == "rsync"]
                     for group in (inspections, streams, permissions, copies):
-                        self.assertEqual(len(group), (count - 1) * (2 if group is inspections else 1))
+                        self.assertEqual(len(group), (count - 1) * (3 if group is inspections else 1))
                         destinations = {call["args"][-1].split(":", 1)[0] if call["tool"] == "rsync"
                                         else call["args"][-2] for call in group}
                         self.assertEqual(destinations, set(nodes[1:]))
-                    self.assertEqual([call["bytes"] for call in streams], [17] * (count - 1))
+                    self.assertEqual([call["bytes"] for call in streams],
+                                     [self.archive.stat().st_size] * (count - 1))
                     # Both distribution scripts must use the same entire routing table.
                     configs = {call["config"] for call in inspections + streams + permissions + copies}
                     self.assertEqual(len(configs), 1)
