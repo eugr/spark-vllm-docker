@@ -278,7 +278,8 @@ COPY --from=flashinfer-builder /workspace/wheels /
 # STAGE 4: vLLM Builder
 # =========================================================
 FROM base AS vllm-builder
-ARG RUSTUP_TOOLCHAIN=stable
+# Match vLLM's rust-toolchain.toml. A cached "stable" can predate slice_split_once.
+ARG RUSTUP_TOOLCHAIN=1.101
 ARG CUTLASS_DSL_VERSION
 ENV RUSTUP_HOME=/opt/rustup
 ENV CARGO_HOME=/opt/cargo
