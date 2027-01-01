@@ -146,6 +146,20 @@ cache and EPLB disabled. Leave the backend on `auto` for Flash TP1 with offload.
 
 ## Integration and refresh
 
+The regular stack was replayed on vLLM
+`537c0cbd2dfb611dcb7841b1380139688450a2fd` and FlashInfer
+`81e98f988c00c5205112b04392e268e5fdd6cae6`. Two series PR heads moved.
+Patch 30 follows #76062 at `b59bac2a474bb595a3932d76f6e238e74e7379c5`
+and reuses the Mistral MoE layer's existing parallel configuration.
+Patch 32 follows #78318 at `02b1b1bcef979834629c67485ffabc90fb0a1d40`
+and retains the 16-head SM12x path. FlashInfer #5943 remains at
+`15c5c8d21388c118558c8370299204aa4b110ced`.
+
+Patch 04 preserves the speculator's graph manager and checks adaptive capture
+shapes through the prepared graph plan. Patch 22 uses the plan's FULL descriptor
+count for each Dory2 variant. Releasing the graphs clears every variant and
+the shared output buffers while preserving the plan for recapture.
+
 All 27 regular vLLM patches apply to `26546a74cb5b85f8fc1a685f957d7b15ffe044d5`.
 Patch 33 keeps upstream #77292's sparse attention draft metadata updates and
 DCP slot mapping. It masks padding lengths only when there is one DCP rank.

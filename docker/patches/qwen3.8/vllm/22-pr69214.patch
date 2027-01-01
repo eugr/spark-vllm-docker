@@ -2,7 +2,7 @@ Subject: [PATCH] [PR #69214] Add Dory2.0 model support
 Upstream-PR: https://github.com/vllm-project/vllm/pull/69214
 Upstream-Commit: abc513cb3e7e17244a694d377bfdea22e1809948
 Integration-Base: f0f2effc1143f3f24653534018e27dd9ed0f7377
-Refresh-Base: 9d63e1a5c4216c4f4eddfacec29d8f6e174a3b89
+Refresh-Base: 537c0cbd2dfb611dcb7841b1380139688450a2fd
 
 Preserve upstream row counts for sequence-sharded pipeline outputs during graph replay.
 
@@ -13,7 +13,7 @@ index 31e1d6717e74105643f6f85eb13738313eab2566..b62b7bb4869fbb75b43d0eb6ff1acb86
 @@ -295,6 +295,28 @@ steps:
          tests/models/ergo/test_amd_kernels_routes.py
        - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
- 
+
 +- label: ":nvidia: (H100) Dory2.0 inference"
 +  key: dory2-inference
 +  timeout_in_minutes: 60
@@ -1287,7 +1287,7 @@ index 7700f1ebbc558ed708ba9e739e8417154e04ce90..af2eb0cf1cbd29e160a74006e6cb997c
 @@ -13,7 +13,7 @@ import regex as re
  import torch
  from safetensors.numpy import save
- 
+
 -from tests.config_utils import create_test_vllm_config
 +from tests.config_utils import create_test_model_config, create_test_vllm_config
  from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
@@ -1308,7 +1308,7 @@ index d0f710f7b14e7a6325866647e599723436d1d94e..9b0bd70bd69d0b50727de48bd574bbe6
 @@ -520,6 +520,9 @@ def test_capture_inputs_match_execute_model(
          def __init__(self):
              self.dummy_embeds_calls = 0
- 
+
 +        def cudagraph_variants(self):
 +            return (None,)
 +
@@ -2178,7 +2178,7 @@ index b745a87d132dd7a2f5eec82134087abaac2c041c..6b3e818e9e684d07e5b6cab7258ebd7f
 @@ -328,6 +328,34 @@ class MambaStateShapeCalculator:
              (2,),
          )
- 
+
 +    @classmethod
 +    def gated_delta_product_state_shape(
 +        cls,
@@ -4840,7 +4840,7 @@ index cb503be09935d60578ebddb4e0b310393594218b..869493eb780b325a5560fcfaa2503881
 @@ -171,6 +171,9 @@ class GDNAttentionMetadata:
          None  # shape: [batch - num_spec_decodes + 1,]
      )
- 
+
 +    # Host query starts are valid for prefills; decode-only tensors may be padded.
 +    non_spec_query_start_loc_cpu: torch.Tensor | None = None
 +
@@ -4864,7 +4864,7 @@ index cf6b22f85473073e078ac7f6a9a0dce3a359399e..e45315840415bbe097ff77b1e3b4ca2f
 @@ -1352,6 +1352,17 @@ class EngineCore:
                  warn_watermarking_override()
              params.watermarking = True
- 
+
 +        request_cache_salt = getattr(
 +            self.vllm_config.model_config.hf_config, "request_cache_salt", None
 +        )
@@ -4885,7 +4885,7 @@ index 443eae8a72f7e2411ef9a71e888b5f2ba9068d7c..cfdc8180ea7cc70fe9811a3ffd8708a7
 +++ b/vllm/v1/engine/input_processor.py
 @@ -192,6 +192,12 @@ class InputProcessor:
                  )
- 
+
              self.validate_logits_processors_params(params)
 +            request_cache_salt = getattr(
 +                self.model_config.hf_config, "request_cache_salt", None
@@ -4893,14 +4893,14 @@ index 443eae8a72f7e2411ef9a71e888b5f2ba9068d7c..cfdc8180ea7cc70fe9811a3ffd8708a7
 +            if request_cache_salt is not None:
 +                # Validate here for a useful frontend error; the engine salts once.
 +                request_cache_salt(params.extra_args, None)
- 
+
              if self.model_config.is_diffusion:
                  # Without --diffusion-config the served canvas is unknown here;
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb924315b8 100644
+index 9dd1ed726268224a48a1cb007a91bdbb59d0574d..20f1e45c3f492c6578cd7fbf984f697f6f3c62ba 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
-@@ -682,21 +682,33 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -700,28 +700,32 @@ class ModelCudaGraphManager(CudaGraphManager):
              varlen_decode=varlen_decode,
              ubatch_runner=ubatch_runner,
          )
@@ -4925,18 +4925,24 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
 -            BatchExecutionDescriptor, dict[str, int]
 +            tuple[Hashable, BatchExecutionDescriptor], dict[str, int]
          ] = {}
- 
+
+-    def release_graphs(self) -> None:
+-        super().release_graphs()
+-        self.graph_outputs.clear()
+-        self.hidden_states = None
+-        self.aux_hidden_states.clear()
+-        self.intermediate_tensors = None
+-        self.intermediate_tensor_rows.clear()
 +    def init_breakable_cg_runner(
 +        self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
 +    ) -> None:
 +        super().init_breakable_cg_runner(
 +            model, key_fn or (lambda *_, **__: self.model_state.cudagraph_variant)
 +        )
-+
+
      def capture(
          self,
-         model: nn.Module,
-@@ -713,6 +725,7 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -739,6 +743,7 @@ class ModelCudaGraphManager(CudaGraphManager):
          pp_handler: "PPHandler | None" = None,
      ) -> None:
          """Capture CUDA graphs for model forward pass."""
@@ -4944,7 +4950,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
          self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
          own_outputs = model_state.full_graph_returns_outputs()
          if self.use_breakable_cg:
-@@ -761,7 +774,10 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -788,7 +793,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                  if own_outputs and torch.cuda.is_current_stream_capturing():
                      # Keep the graph's own output tensors: stable across
                      # replays, and no copy into the shared buffers is recorded.
@@ -4956,7 +4962,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
                      return
                  if self.hidden_states is None:
                      self.hidden_states = persistent_like(hidden_states)
-@@ -777,7 +793,7 @@ class ModelCudaGraphManager(CudaGraphManager):
+@@ -804,7 +812,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                  assert isinstance(model_output, IntermediateTensors)
                  intermediate_tensors = model_output
                  rows = {k: v.shape[0] for k, v in intermediate_tensors.tensors.items()}
@@ -4965,10 +4971,10 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
                  if self.intermediate_tensors is None:
                      self.intermediate_tensors = IntermediateTensors(
                          {
-@@ -916,22 +932,35 @@ class ModelCudaGraphManager(CudaGraphManager):
- 
+@@ -943,22 +951,38 @@ class ModelCudaGraphManager(CudaGraphManager):
+
              return forward_fn
- 
+
 -        super().capture(create_forward_fn, progress_bar_desc)
 +        for variant in model_state.cudagraph_variants():
 +            model_state.cudagraph_variant = variant
@@ -4980,9 +4986,12 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
 +        for graphs in self.variant_graphs.values():
 +            graphs.clear()
 +        self.variant_graphs.clear()
++        self.hidden_states = None
++        self.aux_hidden_states.clear()
++        self.intermediate_tensors = None
 +        self.graph_outputs.clear()
 +        self.intermediate_tensor_rows.clear()
- 
+
      def run_fullgraph(
          self, desc: BatchExecutionDescriptor
      ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
@@ -4997,7 +5006,7 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
              return IntermediateTensors(
                  {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
              )
- 
+
 -        if desc in self.graph_outputs:
 -            hidden_states, aux_hidden_states = self.graph_outputs[desc]
 +        if self.graph_outputs and (variant, desc) in self.graph_outputs:
@@ -5005,30 +5014,19 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
              hidden_states = hidden_states[: desc.num_tokens]
              if not self.use_aux_hidden_state_outputs:
                  return hidden_states
-@@ -1060,7 +1089,7 @@ def prepare_inputs_to_capture(
+@@ -1087,7 +1111,7 @@ def prepare_inputs_to_capture(
  # CUDA graph memory profiling
  # ---------------------------------------------------------------------------
- 
+
 -# Number of FULL graphs captured during profiling; the total FULL capture
 +# Number of FULL graphs captured per variant during profiling; the FULL capture
  # cost is extrapolated from this sample to avoid a second full capture.
  _FULL_GRAPH_PROFILING_SAMPLES = 2
  # Floor for the extrapolated per-graph cost (driver overhead per graph).
-@@ -1153,8 +1182,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
-             # extrapolated total. FULL and PIECEWISE share one pool here just as
-             # they share the global pool at runtime, so the overlap is not
-             # double-counted.
--            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
--            full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
-+            per_variant = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-+            full_estimate = _extrapolate_full_graph_memory(mem_samples, per_variant)
-             return max(measured - sum(mem_samples) + full_estimate, 0)
-         finally:
-             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
-@@ -1177,15 +1206,17 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
+@@ -1171,15 +1195,17 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
          platform_cls._global_graph_pool = saved_global_pool
- 
- 
+
+
 -def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:
 -    """Extrapolate the total FULL capture cost from samples of the largest
 -    graphs. The first capture allocates the pool baseline; later graphs mostly
@@ -5049,8 +5047,8 @@ index cc019cdc90252035cf331ece45e486d4f0110655..c632cf45dba616f245c718751d074beb
 +    first_captures = sum(mem_samples[::stride])
 +    per_graph = sum(max(cost, _MIN_PER_GRAPH_BYTES) for cost in mem_samples[1::stride])
 +    return first_captures + (graphs_per_variant - 1) * per_graph
- 
- 
+
+
  def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
 index 3c17d6d8de1d2fe88589f4a132cc822293b2bffe..a4ce873d8e44812b8fa569705ffaefab0307addc 100644
@@ -5063,10 +5061,10 @@ index 3c17d6d8de1d2fe88589f4a132cc822293b2bffe..a4ce873d8e44812b8fa569705ffaefab
 +from collections.abc import Hashable
  from contextlib import nullcontext
  from typing import Any, ClassVar, cast
- 
+
 @@ -42,6 +43,12 @@ class ModelSpecificAttnMetadata:
- 
- 
+
+
  class ModelState(ABC):
 +    cudagraph_variant: Hashable = None
 +    """Forward topology selected by prepare_inputs or prepare_dummy_inputs."""
@@ -5076,4 +5074,4 @@ index 3c17d6d8de1d2fe88589f4a132cc822293b2bffe..a4ce873d8e44812b8fa569705ffaefab
 +
      supports_prompt_embeds: ClassVar[bool] = False
      """Whether this state implements user-provided prompt embeddings."""
- 
+

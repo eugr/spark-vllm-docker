@@ -1,7 +1,7 @@
 Subject: [PATCH] [PR #76062] [Model] Enable EPLB for Mistral 5 with MTP
 Upstream-PR: https://github.com/vllm-project/vllm/pull/76062
-Upstream-Commit: 16d0670fb29bd09616136fecc8f387beedcb4d5a
-Refresh-Base: 26546a74cb5b85f8fc1a685f957d7b15ffe044d5
+Upstream-Commit: b59bac2a474bb595a3932d76f6e238e74e7379c5
+Refresh-Base: 537c0cbd2dfb611dcb7841b1380139688450a2fd
 
 diff --git a/tests/models/mistral/test_mistral5.py b/tests/models/mistral/test_mistral5.py
 index adc70c8af4fc226e33e50dc30327ea30c73240fc..4df95661ed6fd1261c7c173e744ed4d1488fc756 100644
@@ -195,18 +195,10 @@ index 0cbbdf192de9f04ad835b9d1ad28662c6f4b2126..5efc35a9664a7727ff383f20e31274e6
 
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
 diff --git a/vllm/models/mistral/mistral5/nvidia/moe.py b/vllm/models/mistral/mistral5/nvidia/moe.py
-index 3ecd9ccfd2f24fac0b9ecfcea4d14279efbf4c41..080b8110acc6f80b6e3ca2edd89e03251a46c798 100644
+index 3ecd9ccfd2f24fac0b9ecfcea4d14279efbf4c41..ce8a1211d8d39b153096529c90c11df10a0e0a99 100644
 --- a/vllm/models/mistral/mistral5/nvidia/moe.py
 +++ b/vllm/models/mistral/mistral5/nvidia/moe.py
-@@ -248,6 +248,7 @@ class MistralLatentMoE(nn.Module):
-     ) -> None:
-         super().__init__()
-         quant_config = vllm_config.quant_config
-+        parallel_config = vllm_config.parallel_config
-         hidden_size = config.hidden_size
-         latent_size = config.moe_latent_size
-         num_experts = config.n_routed_experts
-@@ -327,6 +328,12 @@ class MistralLatentMoE(nn.Module):
+@@ -327,6 +327,12 @@ class MistralLatentMoE(nn.Module):
              routed_scaling_factor=routed_scale,
              e_score_correction_bias=score_bias,
              custom_routing_function=routing_function,

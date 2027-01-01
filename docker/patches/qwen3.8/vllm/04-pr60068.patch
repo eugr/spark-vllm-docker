@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #60068] [MRV2][Spec Decode] Opt-in confidence stop for auto
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60068
 Upstream-Commit: 8ae78ccaf8825b3e55ab014e282c769902ca198c
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 9d63e1a5c4216c4f4eddfacec29d8f6e174a3b89
+Refresh-Base: 537c0cbd2dfb611dcb7841b1380139688450a2fd
 
 Preserve both quantized draft-head and adaptive-depth documentation/tests.
 Use #60692's supports_decode_metadata_update API; confidence stopping
@@ -99,7 +99,7 @@ index 561d96a904b8ab6cb82379b697c29c60b741aaf7..24888932620e93a49e3dfbe09b1e82c8
 +    assert drafts_per_round[None] == 3
 +    assert 1 <= drafts_per_round[0.6] < 4, drafts_per_round
 diff --git a/tests/v1/spec_decode/test_dynamic_sd_cug.py b/tests/v1/spec_decode/test_dynamic_sd_cug.py
-index eea7efb8a7a5e4a30a6556484d1e5a296c09cbaf..29977e92f2c32807237962e66c8e6b9bc59942ee 100644
+index 9b41986deb6d1dd8d909dcb4072ecc7f0ce690ba..475519798ede768bc16d83fdf24458a8fc011e91 100644
 --- a/tests/v1/spec_decode/test_dynamic_sd_cug.py
 +++ b/tests/v1/spec_decode/test_dynamic_sd_cug.py
 @@ -28,6 +28,8 @@ def _create_vllm_config_for_dsd(
@@ -120,7 +120,7 @@ index eea7efb8a7a5e4a30a6556484d1e5a296c09cbaf..29977e92f2c32807237962e66c8e6b9b
      vllm_config.speculative_config = speculative_config
      # Resolve both kinds of sizes from the deprecated shared ones.
      vllm_config.uniform_decode_query_len = max_decode_query_len
-@@ -455,3 +459,50 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
+@@ -451,3 +455,50 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
                  assert desc.num_tokens == num_tokens
                  assert desc.num_reqs is None
              assert desc.num_active_loras == 0
@@ -168,7 +168,7 @@ index eea7efb8a7a5e4a30a6556484d1e5a296c09cbaf..29977e92f2c32807237962e66c8e6b9b
 +    )
 +    shapes = {
 +        (desc.uniform_token_count, desc.num_reqs)
-+        for desc in manager._capture_descs[CUDAGraphMode.FULL]
++        for desc in manager.prepare_capture().capture_descs[CUDAGraphMode.FULL]
 +    }
 +    assert shapes == expected
 diff --git a/tests/v1/worker/test_gpu_draft_confidence_stop.py b/tests/v1/worker/test_gpu_draft_confidence_stop.py
@@ -491,7 +491,7 @@ index bac67c99ef69a7b54d64b4150ad6d8f3239059f2..bf5ce09fe4d5f384a17b61af38be1ef7
 +            num_drafted = torch.minimum(num_drafted, num_proposed)
          num_verified = torch.minimum(num_in_forward, num_drafted)
          return num_drafted, num_verified
- 
+
 diff --git a/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py b/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
 index 44fa630c88e4edb3eb85b520a3838736217dfd81..d5f626d444c90aff5c2e51b1f830b370463a3149 100644
 --- a/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py
@@ -661,10 +661,10 @@ index 0000000000000000000000000000000000000000..ac762b2b38c4c38d815c16befbc8b7b0
 +        self._resolve_pending()
 +        return self._num_drafts_np[slots]
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
-index 9ad81e0a0c1e5558d97b99f11e3f20438120592a..852e379aad554b6ebb93f5f45ac35969f4ede9e8 100644
+index d13cab2ee8376b4f436dddcae4db1c24159732ab..13bcb8b526113aff95d8963cd1c91e896703047b 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
-@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+@@ -47,6 +47,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
  from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
      OnlineAcceptanceEstimator,
  )
@@ -672,15 +672,15 @@ index 9ad81e0a0c1e5558d97b99f11e3f20438120592a..852e379aad554b6ebb93f5f45ac35969
  from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
  from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
  from vllm.v1.worker.utils import (
-@@ -168,6 +169,7 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -177,6 +178,7 @@ class DraftModelSpeculator(BaseSpeculator):
      # Draft prefill runs on the target's batch, so it can reuse the target
      # forward's attention metadata. Otherwise the drafter rebuilds it.
      can_reuse_target_attn_metadata: bool = True
 +    confidence_stop: DraftConfidenceStop | None = None
+     cudagraph_manager: CudaGraphManager | None = None
 
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
-         vllm_config = get_draft_vllm_config(vllm_config)
-@@ -274,6 +276,18 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -284,6 +286,18 @@ class DraftModelSpeculator(BaseSpeculator):
                  watermark_config.deduplicate_contexts_max_history,
              )
 
@@ -699,7 +699,7 @@ index 9ad81e0a0c1e5558d97b99f11e3f20438120592a..852e379aad554b6ebb93f5f45ac35969
          self.supports_mm_inputs = False
          self.pcp_manager: PCPManager | None = None
          # Whether every draft attention builder can refresh its decode metadata
-@@ -643,6 +657,9 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -657,6 +671,9 @@ class DraftModelSpeculator(BaseSpeculator):
              if logits_as_input
              else self.compute_draft_logits(hidden_states, spec_step_idx)
          )
