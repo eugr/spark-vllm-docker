@@ -1,0 +1,164 @@
+From 09d0151f9282b52d706d599ecfd71ed5d4188aed Mon Sep 17 00:00:00 2001
+From: Alex Bilichenko <alexbi29@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:07:12 -0800
+Subject: [PATCH] [Perf][Mistral5] Run the specialized GDP stage on SM120
+
+SM12x has 99 KiB of shared memory per SM: size the recurrence kernel's
+occupancy hint and the split-K GEMM's ring for it. The attention stage needs
+CTA clusters with distributed shared memory, so it stays on SM10x. Opt-in with
+decode_backend=latency_specialized; the default is unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011i1FgmVYf1ftX7bfbLsFCn
+Signed-off-by: Alex Bilichenko <alexbi29@users.noreply.github.com>
+---
+ .../mistral5/nvidia/specialized_decode/test_gdp.py   |  8 ++++++--
+ .../mistral5/nvidia/specialized_decode/__init__.py   |  2 +-
+ .../mistral5/nvidia/specialized_decode/attention.py  |  3 +++
+ .../mistral5/nvidia/specialized_decode/gdp.py        | 12 ++++++++++--
+ .../nvidia/specialized_decode/gdp_recurrence.py      | 11 ++++++++---
+ 5 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py
+index ba7fa8612653..c44239c2650e 100644
+--- a/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py
++++ b/tests/models/mistral/mistral5/nvidia/specialized_decode/test_gdp.py
+@@ -33,8 +33,8 @@
+
+ pytestmark = pytest.mark.skipif(
+     not current_platform.is_cuda()
+-    or not any(current_platform.is_device_capability(cap) for cap in (100, 103)),
+-    reason="needs SM10x",
++    or not any(current_platform.is_device_capability(cap) for cap in (100, 103, 120)),
++    reason="needs SM10x or SM120",
+ )
+
+ ROWS = (4, 8, 16, 32, 64)
+@@ -133,6 +133,10 @@ def _context(dist_init, workspace_init):
+         yield
+
+
++@pytest.mark.skipif(
++    current_platform.is_cuda() and current_platform.is_device_capability_family(120),
++    reason="FlashInfer's Cake kernel, the reference, has no SM12x route",
++)
+ @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+ @pytest.mark.parametrize("rows", ROWS)
+ @pytest.mark.parametrize("geometry", GEOMETRY)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py
+index 5a351d51e9e7..b6dd95f1af02 100644
+--- a/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/__init__.py
+@@ -115,7 +115,7 @@ def unsupported(vllm_config: VllmConfig, *, default: bool = False) -> list[str]:
+     cudagraph_mode = compilation.cudagraph_mode
+     model, differences = _model(vllm_config.model_config.hf_text_config)
+     draft_config = spec.draft_model_config if spec is not None else None
+-    gpus = (100,) if default else (100, 103)
++    gpus = (100,) if default else (100, 103, 120)
+     requirements = {
+         f"an {' or '.join(f'SM{sm}' for sm in gpus)} GPU": (
+             current_platform.is_cuda()
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py
+index 42ccabdb4f55..d341e468dee3 100644
+--- a/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/attention.py
+@@ -9,6 +9,7 @@
+ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+     FlashInferCutedslMxfp8LinearKernel,
+ )
++from vllm.platforms import current_platform
+
+ from . import stages
+ from .attention_front import GROUP, MAX_ROWS, AttentionFront, Weight
+@@ -21,6 +22,8 @@ class FusedAttention(stages.AttentionStage):
+
+     @classmethod
+     def unsupported(cls, modules):
++        if not current_platform.is_device_capability_family(100):
++            return "SM10x: its CTAs share memory across a cluster"
+         if not all(
+             attn.indexer is not None
+             and attn.indexer.use_fused_fp8
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py
+index 71102c7994f3..c09a5ae730e0 100644
+--- a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp.py
+@@ -13,6 +13,8 @@
+     run_warp_splitk_dense,
+ )
+
++from vllm.platforms import current_platform
++
+ from .gdp_recurrence import (
+     HEAD_COLUMNS,
+     HEAD_LOGITS,
+@@ -25,6 +27,7 @@
+
+ _SPLIT_K_ROWS = 16  # cuBLAS past it
+ _OUTPUT_TILE = 32
++_SM12X_RING_BYTES = 88 * 1024
+
+
+ class FusedGdp(GdpStage):
+@@ -92,11 +95,16 @@ def _project(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+     k_tile = 256 if k % 256 == 0 else 128
+     tiles = k // k_tile
+     # A ring of 4 K tiles, or all of o_proj's 5 or 6.
++    token_tile = 8 if rows <= 8 else 16
++    stages = tiles if tiles <= 6 else 4
++    if current_platform.is_device_capability_family(120):
++        # The ring has to fit 99 KiB of shared memory, not 227.
++        stages = min(stages, _SM12X_RING_BYTES // (2 * k_tile * (32 + token_tile)))
+     tactic = WarpSplitKTactic(
+         output_tile=_OUTPUT_TILE,
+-        token_tile=8 if rows <= 8 else 16,
++        token_tile=token_tile,
+         k_tile=k_tile,
+-        stages=tiles if tiles <= 6 else 4,
++        stages=stages,
+         b_loader_warps=2,
+     )
+     return run_warp_splitk_dense(x, weight.t(), out, pdl=True, tactic=tactic)
+diff --git a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py
+index 9873df2b4e68..889f5bd8b4f4 100644
+--- a/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py
++++ b/vllm/models/mistral/mistral5/nvidia/specialized_decode/gdp_recurrence.py
+@@ -38,7 +38,8 @@
+
+ _NAME = "mistral5_gdp_recurrence"
+ _THREADS = 256
+-_HALF_SM_BYTES = 110_000  # with the static arrays, over half of an SM's shared memory
++# By SM major version: with the static arrays, over half of an SM's shared memory.
++_HALF_SM_BYTES = {10: 110_000, 12: 40_000}
+ _SOURCE = r"""
+ typedef unsigned short u16;
+ typedef unsigned int u32;
+@@ -394,6 +395,10 @@ class _Args(ctypes.Structure):
+     ]  # fmt: skip
+
+
++def _half_sm_bytes(device: torch.device) -> int:
++    return _HALF_SM_BYTES[torch.cuda.get_device_capability(device)[0]]
++
++
+ @cache
+ def compile_recurrence(device: torch.device):
+     from cuda.bindings import driver as cu
+@@ -403,7 +408,7 @@ def compile_recurrence(device: torch.device):
+         device, _SOURCE, f"{_NAME}.cu", defines, (_NAME,)
+     )
+     attribute = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+-    (status,) = cu.cuFuncSetAttribute(function, attribute, _HALF_SM_BYTES)
++    (status,) = cu.cuFuncSetAttribute(function, attribute, _half_sm_bytes(device))
+     assert status == cu.CUresult.CUDA_SUCCESS, status
+     return function, module
+
+@@ -462,7 +467,7 @@ def gdp_recurrence(
+     config.hStream = cu.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+     # Two CTAs fit an SM. Up to one per SM, unused shared memory keeps them apart.
+     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+-    config.sharedMemBytes = _HALF_SM_BYTES if sms // 2 < ctas <= sms else 0
++    config.sharedMemBytes = _half_sm_bytes(x.device) if sms // 2 < ctas <= sms else 0
+     config.attrs, config.numAttrs = [pdl], 1
+     pointers = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+     (status,) = cu.cuLaunchKernelEx(config, function, ctypes.addressof(pointers), 0)

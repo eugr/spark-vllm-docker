@@ -110,6 +110,45 @@ class PatchSeriesTests(unittest.TestCase):
         self.assertIn("Already present", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
 
+    def test_mistral5_sm120_followup_applies_after_bundled_specialized_decode(self):
+        directory = PROJECT / "docker/patches/qwen3.8/vllm"
+        prerequisite = (directory / "33-pr77274.patch").read_text()
+        followup = directory / "35-mistral5-sm120-gdp.patch"
+        paths = re.findall(r"(?m)^diff --git a/(\S+) b/", followup.read_text())
+        self.assertEqual(len(paths), 5)
+        # The prerequisite adds these files. Reconstruct its exact postimage
+        # rather than duplicating upstream code in fixtures or fetching it.
+        for path in paths:
+            section = next(s for s in re.split(r"(?m)(?=^diff --git )", prerequisite)
+                           if s.startswith(f"diff --git a/{path} "))
+            self.assertIn("new file mode", section)
+            self.assertIn("@@ -0,0", section)
+            content = "\n".join(line[1:] for line in section.splitlines()
+                                if line.startswith("+") and not line.startswith("+++")) + "\n"
+            target = self.source / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        self.commit()
+        (self.series / followup.name).write_text(followup.read_text())
+        (self.series / "series").write_text(followup.name + "\n")
+        result = self.apply()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in paths:
+            compile((self.source / path).read_text(), path, "exec")
+        init_path = next(path for path in paths if path.endswith("/__init__.py"))
+        tree = ast.parse((self.source / init_path).read_text())
+        unsupported = next(node for node in tree.body
+                           if isinstance(node, ast.FunctionDef) and node.name == "unsupported")
+        gpus = next(node.value for node in ast.walk(unsupported)
+                    if isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "gpus" for t in node.targets))
+        expression = compile(ast.Expression(gpus), init_path, "eval")
+        self.assertEqual(eval(expression, {"default": True}), (100,))
+        self.assertEqual(eval(expression, {"default": False}), (100, 103, 120))
+        # A second application must recognize the complete patch as present.
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_doc_conflicts_stop_before_later_patches(self):
         self.patch("first.patch", "feature", "first\n")
         self.patch("docs.patch", "README.md", "incoming documentation\n")
