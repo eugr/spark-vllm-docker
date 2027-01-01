@@ -1,0 +1,81 @@
+--- a/vllm/model_executor/kernels/linear/scaled_mm/deep_gemm.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/deep_gemm.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import os
+ 
+ import torch
+ 
+@@ -28,6 +30,32 @@
+     Fp8BlockScaledMMLinearKernel,
+     FP8ScaledMMLinearLayerConfig,
+ )
++
++
++# Experimental single-process layer handles. Every layer is registered before graph capture.
++_W5_DENSE_SPLIT = os.environ.get("W5_DENSE_SPLIT") == "128"
++_w4a_layers = {}
++_w4a_seen = set()
++
++
++def _w4a_dense_split(x: torch.Tensor, bias: torch.Tensor | None, key: int, n: int) -> torch.Tensor:
++    deep, original, humming, packed = _w4a_layers[key]
++    m = x.numel() // x.shape[-1]
++    use_humming = m <= 128
++    if key == 0 and (m, torch.cuda.is_current_stream_capturing()) not in _w4a_seen:
++        _w4a_seen.add((m, torch.cuda.is_current_stream_capturing()))
++        print(f"W4A split128 dispatch M={m} humming={use_humming} capturing={torch.cuda.is_current_stream_capturing()}", flush=True)
++    if use_humming:
++        return humming.apply_weights(packed, x, bias)
++    return Fp8BlockScaledMMLinearKernel.apply_weights(deep, original, x, bias)
++
++
++def _w4a_dense_split_fake(x: torch.Tensor, bias: torch.Tensor | None, key: int, n: int) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], n))
++
++
++if _W5_DENSE_SPLIT:
++    direct_register_custom_op("w4a_dense_split128", _w4a_dense_split, fake_impl=_w4a_dense_split_fake)
+ 
+ 
+ class DeepGemmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+@@ -87,7 +115,37 @@
+             return False, "The provided metadata is not supported."
+         return True, None
+ 
++    def apply_weights(self, layer, x, bias=None, **kwargs):
++        if _W5_DENSE_SPLIT and hasattr(layer, "_w4a_dense_key"):
++            return torch.ops.vllm.w4a_dense_split128(x, bias, layer._w4a_dense_key, layer._w4a_dense_n)
++        return super().apply_weights(layer, x, bias, **kwargs)
++
+     def process_weights_after_loading(self, layer):
++        if _W5_DENSE_SPLIT and not getattr(layer, "is_bmm", False):
++            from .humming import HummingFP8ScaledMMLinearKernel
++            from vllm.model_executor.utils import kernel_parameters
++
++            # Humming repacks weights. Give it private parameters and preserve the
++            # original layer for DeepGEMM, including the original checkpoint layout.
++            packed = torch.nn.Module()
++            for attr in ("input_size", "input_size_per_partition", "output_partition_sizes",
++                         "params_dtype", "has_bias", "processed_weight_dims"):
++                if hasattr(layer, attr):
++                    setattr(packed, attr, getattr(layer, attr))
++            for name, p in kernel_parameters(layer).items():
++                q = torch.nn.Parameter(p.detach().clone(), requires_grad=False)
++                for attr in ("input_dim", "output_dim"):
++                    if hasattr(p, attr):
++                        setattr(q, attr, getattr(p, attr))
++                packed.register_parameter(name, q)
++            humming = HummingFP8ScaledMMLinearKernel(self.config, layer_param_names=["weight", "weight_scale", "input_scale", "input_scale_ub"])
++            humming.process_weights_after_loading(packed)
++            key = len(_w4a_layers)
++            layer._w4a_dense_key = key
++            layer._w4a_dense_n = sum(layer.output_partition_sizes)
++            _w4a_layers[key] = (self, layer, humming, packed)
++            if key in (0, 159):
++                print(f"W4A split128 registered {key + 1} dense layers", flush=True)
+         super().process_weights_after_loading(layer)
+         params = self._get_layer_params(layer)
+         assert layer.weight_block_size is not None
