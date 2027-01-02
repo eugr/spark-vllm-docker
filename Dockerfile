@@ -751,7 +751,7 @@ ARG BUILD_JOBS
 WORKDIR /tmp/ffmpeg
 RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential curl ca-certificates pkg-config xz-utils libvpx-dev libdav1d-dev libssl-dev zlib1g-dev && \
+        build-essential curl ca-certificates pkg-config xz-utils nasm libvpx-dev libdav1d-dev libssl-dev zlib1g-dev && \
     curl -fsSL --retry 3 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o ffmpeg.tar.xz && \
     echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg.tar.xz' | sha256sum -c - && \
     tar -xf ffmpeg.tar.xz --strip-components=1 && \

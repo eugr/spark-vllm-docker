@@ -62,6 +62,16 @@ by glibc from reducing the KV budget. API servers and workers still trim after
 startup garbage collection and warmup. Both trims are included in exported
 vLLM wheels; platforms without `malloc_trim` skip them.
 
+Regular source builds include the opt-in SM120 Gated DeltaProduct (GDP) stage
+from the [Mistral 5 specialized-decode follow-up](https://github.com/alexbi29/vllm/commit/09d0151f9282b52d706d599ecfd71ed5d4188aed).
+On a supported Mistral 5 deployment, enable it with
+`--additional-config '{"decode_backend":"latency_specialized"}'`. The backend
+requires MTP with `num_speculative_tokens=3` and its other deployment checks;
+on SM120, attention and MoE retain their supported stock stages. Automatic
+selection is unchanged. The patch is applied before the vLLM wheel is built.
+Use `--rebuild-vllm` to rebuild an older wheel; `--use-wheels` requires wheels
+that already contain this follow-up.
+
 Runtime images also set `VLLM_WSL2_ENABLE_PIN_MEMORY=1` by default. Pass
 `-e VLLM_WSL2_ENABLE_PIN_MEMORY=0` to `launch-cluster.sh` or `docker run` to opt
 out.
