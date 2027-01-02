@@ -85,7 +85,9 @@ def profile_problems(card):
             problems.append('Utilization minima require an automatic-KV profile; explicit KV bytes bypass sizing-cost measurement.')
         cache = rank.get('kv_cache') or {}
         storage = cache.get('storage') or {}
-        if not positive(storage.get('cuda_storage_bytes')) or storage.get('cpu_storage_bytes') != 0:
+        if cache.get('extensible'):
+            problems.append('Fixed-pool fit estimates do not apply to an extensible KV cache.')
+        elif not positive(storage.get('cuda_storage_bytes')) or storage.get('cpu_storage_bytes') != 0:
             problems.append('Requires measured GPU KV storage without CPU KV offload.')
         utilization = rank.get('utilization_check') or {}
         snapshot = utilization.get('snapshot') or {}

@@ -295,6 +295,11 @@ DP=DCP=PCP=1, matching GPU name/architecture, and complete startup coverage.
 The source card must use automatic KV sizing: an explicit-KV run skips sizing
 cost profiling, so subtracting its fixed cache budget from the initial request
 cannot establish a utilization minimum.
+With vLLM's extensible KV cache, the profiler records committed blocks and their
+physically mapped bytes separately from reserved blocks. The rank report shows
+these measurements. The capacity checker returns unknown for this cache because
+its virtual reservation can exceed available RAM. Older cards recorded without
+this distinction should be recollected if the run used the extensible cache.
 Resizing supports verified uniform shared pools containing `FullAttentionSpec`,
 `MambaSpec`, and `SlidingWindowSpec`. Other layouts can still reuse the measured
 allocation at the same RAM size, but reduced-cache estimates remain unknown.

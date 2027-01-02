@@ -135,6 +135,40 @@ class PatchTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_extensible_cache_reports_mapped_bytes_instead_of_virtual_tensor_size(self):
+        allocation = SimpleNamespace(capacity_blocks=4096, num_committed_blocks=32,
+                                     physical_bytes=64 * REPORT.MIB)
+        worker = SimpleNamespace(model_runner=SimpleNamespace(extensible_kv_cache=allocation, kv_caches=[]),
+                                 vllm_config=SimpleNamespace())
+        # Current KVCacheGroup has a per-layer spec map instead of kv_cache_spec.
+        config = SimpleNamespace(num_blocks=4096, kv_cache_groups=[SimpleNamespace(
+            kv_cache_specs={"a": SimpleNamespace(page_size_bytes=256),
+                            "b": SimpleNamespace(page_size_bytes=512)}, block_size=16)], kv_cache_tensors=[])
+        core = SimpleNamespace(kv_cache_utils=SimpleNamespace(get_kv_cache_capacity=lambda *_: (65536, 2)))
+        with patch.dict(sys.modules, {"vllm.v1.core": core}), \
+             patch.object(PROBE, "storage_inventory", return_value={"cuda_storage_bytes": 8 * REPORT.GIB}):
+            measured = PROBE.kv_inventory(worker, config)
+        summary = CARD.kv_summary(measured)
+        self.assertEqual(summary["extensible"], {"reserved_blocks": 4096, "committed_blocks": 32,
+                                                 "physical_bytes": 64 * REPORT.MIB})
+        self.assertIsNone(summary.get("storage"))
+        self.assertIsNone(summary.get("equivalent_capacity_tokens"))
+
+    def test_fixed_kv_groups_preserve_uniform_layout_and_reject_mixed_strides(self):
+        spec = SimpleNamespace(block_size=16, page_size_bytes=256)
+        old = SimpleNamespace(kv_cache_spec=spec, layer_names=["a", "b"])
+        uniform = SimpleNamespace(kv_cache_specs={"a": spec, "b": spec}, block_size=16)
+        mixed = SimpleNamespace(kv_cache_specs={"a": spec, "b": SimpleNamespace(
+            block_size=16, page_size_bytes=512)}, block_size=16)
+        config = SimpleNamespace(num_blocks=128, kv_cache_groups=[old, uniform, mixed], kv_cache_tensors=[])
+        with patch.dict(sys.modules, {"vllm.v1.core": SimpleNamespace(kv_cache_utils=SimpleNamespace())}):
+            measured = PROBE.kv_inventory(SimpleNamespace(model_runner=SimpleNamespace()), config)
+        legacy, current, heterogeneous = measured["groups"]
+        self.assertEqual(legacy, current)
+        self.assertEqual(current["page_size_bytes"], 256)
+        self.assertEqual(heterogeneous["layers"], 2)
+        self.assertIsNone(heterogeneous["page_size_bytes"])
+
     def tearDown(self):
         PROBE._worker = None
         PROBE._role = "process"
@@ -364,6 +398,13 @@ class ReportTests(unittest.TestCase):
         self.assertIn("8.000 GiB (50.0%)", report)
         self.assertIn("unavailable", report)
         self.assertNotIn("runtime", report)
+
+    def test_rank_report_uses_committed_extensible_kv_bytes(self):
+        self.rank["kv_cache"] = {"extensible": {"reserved_blocks": 4096, "committed_blocks": 32,
+                                                "physical_bytes": REPORT.GIB // 4}}
+        report = REPORT.markdown_report(self.card)
+        self.assertIn("0.250 GiB", report)
+        self.assertIn("32 of 4096", report)
 
     def test_relative_series_keep_unknown_intervals_and_real_baselines(self):
         points = REPORT.startup_points(self.rank, self.host)
