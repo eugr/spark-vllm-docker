@@ -4,7 +4,7 @@ Subject: [PATCH] [PR #60068] [MRV2][Spec Decode] Opt-in confidence stop for auto
 Upstream-PR: https://github.com/vllm-project/vllm/pull/60068
 Upstream-Commit: 8ae78ccaf8825b3e55ab014e282c769902ca198c
 Integration-Base: 564ac0de1b228568cafcbfbe8ccaccc82d6023eb
-Refresh-Base: 537c0cbd2dfb611dcb7841b1380139688450a2fd
+Refresh-Base: 9c0c12dca14efb04ea18b9d2de97c652cb08f526
 
 Preserve both quantized draft-head and adaptive-depth documentation/tests.
 Use #60692's supports_decode_metadata_update API; confidence stopping
@@ -661,26 +661,26 @@ index 0000000000000000000000000000000000000000..ac762b2b38c4c38d815c16befbc8b7b0
 +        self._resolve_pending()
 +        return self._num_drafts_np[slots]
 diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
-index d13cab2ee8376b4f436dddcae4db1c24159732ab..13bcb8b526113aff95d8963cd1c91e896703047b 100644
+index 888ac635e9b5e8762f715f2fe56ce27f57fccb62..ae3f7052734afe4159ae3134f6db422428a2d8af 100644
 --- a/vllm/v1/worker/gpu/spec_decode/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
-@@ -47,6 +47,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+@@ -49,6 +49,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
  from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
      OnlineAcceptanceEstimator,
  )
 +from vllm.v1.worker.gpu.spec_decode.confidence_stop import DraftConfidenceStop
  from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
- from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
- from vllm.v1.worker.utils import (
-@@ -177,6 +178,7 @@ class DraftModelSpeculator(BaseSpeculator):
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+     ChainRejectionSampler,
+@@ -228,6 +229,7 @@ class DraftModelSpeculator(BaseSpeculator):
      # Draft prefill runs on the target's batch, so it can reuse the target
      # forward's attention metadata. Otherwise the drafter rebuilds it.
      can_reuse_target_attn_metadata: bool = True
 +    confidence_stop: DraftConfidenceStop | None = None
      cudagraph_manager: CudaGraphManager | None = None
-
-     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-@@ -284,6 +286,18 @@ class DraftModelSpeculator(BaseSpeculator):
+     # Tree verify inputs, set by `load_model` when the speculator drafts trees.
+     spec_tree: SpecTreeInputs | None = None
+@@ -337,6 +339,18 @@ class DraftModelSpeculator(BaseSpeculator):
                  watermark_config.deduplicate_contexts_max_history,
              )
 
@@ -699,7 +699,7 @@ index d13cab2ee8376b4f436dddcae4db1c24159732ab..13bcb8b526113aff95d8963cd1c91e89
          self.supports_mm_inputs = False
          self.pcp_manager: PCPManager | None = None
          # Whether every draft attention builder can refresh its decode metadata
-@@ -657,6 +671,9 @@ class DraftModelSpeculator(BaseSpeculator):
+@@ -747,6 +761,9 @@ class DraftModelSpeculator(BaseSpeculator):
              if logits_as_input
              else self.compute_draft_logits(hidden_states, spec_step_idx)
          )

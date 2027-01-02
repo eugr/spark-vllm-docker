@@ -146,6 +146,15 @@ cache and EPLB disabled. Leave the backend on `auto` for Flash TP1 with offload.
 
 ## Integration and refresh
 
+All 27 vLLM patches apply to `9c0c12dca14efb04ea18b9d2de97c652cb08f526`
+and both FlashInfer patches apply to `efe5f580f024bc2fcd5c65d16ccc6d37881a81e0`.
+The PR heads still match their frozen revisions. Patch 04 keeps #60068's
+confidence stop alongside the tree rejection sampler and tree inputs from
+#71940. Patch 16 keeps the post-load heap trim after #79663 removed the
+cached stream import. The selected vLLM source still needs the carried
+changes from #54617, #59021, #59740, #69214 and #76062, as well as the
+Python authentication backport from #58028.
+
 The regular stack was replayed on vLLM
 `537c0cbd2dfb611dcb7841b1380139688450a2fd` and FlashInfer
 `81e98f988c00c5205112b04392e268e5fdd6cae6`. Two series PR heads moved.
